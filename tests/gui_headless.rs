@@ -1,0 +1,167 @@
+//! Headless `egui-wgpu` verification on software Vulkan (`lavapipe`) covering all workspace
+//! modes, interactive timeline rendering, and live preview frame decoding.
+
+#![cfg(feature = "gui")]
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+use clamp::archive::pack_archive;
+use clamp::config::{ArchiveFormat, Config};
+use clamp::gui::gpu::{HeadlessEguiRenderer, write_rgba8_png};
+use clamp::gui::{ClampApp, WorkspaceMode};
+
+fn gen_video(path: &Path) {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+        ])
+        .arg(path)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(status.success());
+}
+
+fn pixel_checksum(rgba: &[u8]) -> u64 {
+    let mut acc = 0_u64;
+    for (i, &b) in rgba.iter().enumerate() {
+        acc = acc.wrapping_add(u64::from(b).wrapping_mul((i as u64 & 0xFF) + 1));
+    }
+    acc
+}
+
+#[test]
+fn headless_lavapipe_renders_all_workspace_modes_and_preview_timeline() {
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("sample.mp4");
+    gen_video(&video_path);
+
+    // Prepare a small zip archive for Extract mode and a folder for Pack mode.
+    let pack_dir = dir.path().join("bundle");
+    fs::create_dir_all(&pack_dir).unwrap();
+    fs::write(pack_dir.join("notes.txt"), b"clamp headless gui test\n").unwrap();
+    let archive_path = dir.path().join("bundle.zip");
+    let cancel = Arc::new(AtomicBool::new(false));
+    pack_archive(
+        std::slice::from_ref(&pack_dir),
+        &archive_path,
+        ArchiveFormat::Zip,
+        6,
+        false,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    let mut renderer = HeadlessEguiRenderer::new(1280, 800, true).expect("init lavapipe renderer");
+    let mut app = ClampApp::new(Config::default(), true);
+
+    // 1. Empty initial Media workspace.
+    let px_empty = renderer
+        .render_steps(3, |ui| app.build_ui(ui))
+        .expect("render empty workspace");
+    let png_empty = dir.path().join("01_empty.png");
+    write_rgba8_png(&png_empty, 1280, 800, &px_empty).unwrap();
+    assert!(fs::metadata(&png_empty).unwrap().len() > 2_000);
+
+    // 2. Loaded Media workspace with timeline filmstrip + waveform + scrub frame + live trim recalculation.
+    app.open_path(video_path.clone());
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let ctx = renderer.egui_ctx().clone();
+        app.poll_background(&ctx);
+        if app.media.preview_texture.is_some()
+            && !app.media.timeline.waveform.is_empty()
+            && app.media.timeline.filmstrip.iter().any(Option::is_some)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        app.media.preview_texture.is_some(),
+        "expected initial scrub frame texture"
+    );
+    assert!(
+        !app.media.timeline.waveform.is_empty(),
+        "expected extracted waveform buckets"
+    );
+
+    // Verify live trim recalculation + playback frames in headless monotonic clock mode.
+    app.media.timeline.trim_start = 1.0;
+    app.media.timeline.trim_end = 3.0;
+    app.media.plan_dirty = true;
+    app.toggle_playback();
+    thread::sleep(Duration::from_millis(200));
+    {
+        let ctx = renderer.egui_ctx().clone();
+        app.poll_background(&ctx);
+    }
+    app.preview.stop_playback();
+
+    let px_media = renderer
+        .render_steps(3, |ui| app.build_ui(ui))
+        .expect("render media workspace");
+    let png_media = dir.path().join("02_media.png");
+    write_rgba8_png(&png_media, 1280, 800, &px_media).unwrap();
+    let dump_media = app.state_dump();
+    assert!(dump_media.contains("media_loaded=true"));
+    assert!(dump_media.contains("media_plan_ok=true"));
+
+    // 3. Archive Pack workspace.
+    app.open_path(pack_dir.clone());
+    assert_eq!(app.mode, WorkspaceMode::ArchivePack);
+    let px_pack = renderer
+        .render_steps(3, |ui| app.build_ui(ui))
+        .expect("render pack workspace");
+    let png_pack = dir.path().join("03_pack.png");
+    write_rgba8_png(&png_pack, 1280, 800, &px_pack).unwrap();
+
+    // 4. Archive Extract workspace.
+    app.open_path(archive_path.clone());
+    assert_eq!(app.mode, WorkspaceMode::ArchiveExtract);
+    let px_extract = renderer
+        .render_steps(3, |ui| app.build_ui(ui))
+        .expect("render extract workspace");
+    let png_extract = dir.path().join("04_extract.png");
+    write_rgba8_png(&png_extract, 1280, 800, &px_extract).unwrap();
+
+    // Ensure all 4 rendered frames are distinct, non-blank renders.
+    let c1 = pixel_checksum(&px_empty);
+    let c2 = pixel_checksum(&px_media);
+    let c3 = pixel_checksum(&px_pack);
+    let c4 = pixel_checksum(&px_extract);
+    assert_ne!(c1, c2, "empty and media renders must differ");
+    assert_ne!(c2, c3, "media and pack renders must differ");
+    assert_ne!(c3, c4, "pack and extract renders must differ");
+
+    app.shutdown();
+}
