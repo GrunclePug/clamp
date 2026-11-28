@@ -356,3 +356,137 @@ fn extracts_targz_rooted_at_dot_slash() {
         b"hello from dot-slash tar"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn blocks_symlink_higher_up_inside_extraction_root_and_preserves_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("nested.zip");
+    {
+        let mut zw = ZipWriter::new(File::create(&archive).unwrap());
+        zw.start_file("a/b/c.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"escape-attempt").unwrap();
+        zw.finish().unwrap();
+    }
+
+    // Create dest/a -> outside_dir, where outside_dir/b already exists as a real directory.
+    // Walking only from parent upward and stopping at the first existing dir (`b`) would miss `a`!
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(outside.join("b")).unwrap();
+    let dest = dir.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    std::os::unix::fs::symlink(&outside, dest.join("a")).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let err = extract_archive(
+        &archive,
+        &dest,
+        Bytes::parse("10MB").unwrap(),
+        true,
+        &cancel,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("symlink") || err.to_string().contains("non-directory"),
+        "expected symlink ancestor rejection, got: {err}"
+    );
+    assert!(!outside.join("b/c.txt").exists());
+
+    // Verify new files do not end up 0600 and overwriting preserves ordinary mode (0640).
+    let clean_dest = dir.path().join("clean_dest");
+    extract_archive(
+        &archive,
+        &clean_dest,
+        Bytes::parse("10MB").unwrap(),
+        false,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    let extracted_file = clean_dest.join("a/b/c.txt");
+    let new_mode = fs::metadata(&extracted_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        new_mode & 0o600,
+        0o600,
+        "new extracted file should be user rw, got {new_mode:o}"
+    );
+    // Explicitly set group-readable 0640 and verify overwrite preserves it.
+    fs::set_permissions(&extracted_file, fs::Permissions::from_mode(0o640)).unwrap();
+    extract_archive(
+        &archive,
+        &clean_dest,
+        Bytes::parse("10MB").unwrap(),
+        true,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    let overwritten_mode = fs::metadata(&extracted_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        overwritten_mode, 0o640,
+        "overwrite must preserve destination permissions (0640), got {overwritten_mode:o}"
+    );
+}
+
+#[test]
+fn packs_two_folders_with_same_basename_and_distinct_files() {
+    let dir = TempDir::new().unwrap();
+    let first = dir.path().join("one/shared");
+    let second = dir.path().join("two/shared");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(first.join("a.txt"), b"alpha").unwrap();
+    fs::write(second.join("b.txt"), b"beta").unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    for (fmt, name) in [
+        (ArchiveFormat::Zip, "merged.zip"),
+        (ArchiveFormat::TarGz, "merged.tar.gz"),
+    ] {
+        let archive = dir.path().join(name);
+        let packed = pack_archive(
+            &[first.clone(), second.clone()],
+            &archive,
+            fmt,
+            6,
+            false,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(packed.files_packed, 2);
+
+        let dest = dir.path().join(format!("merged_out_{}", fmt.extension()));
+        extract_archive(
+            &archive,
+            &dest,
+            Bytes::parse("10MB").unwrap(),
+            false,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("shared/a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(dest.join("shared/b.txt")).unwrap(), b"beta");
+    }
+
+    // Duplicate file paths inside same-basename folders must still be rejected in ZIP.
+    fs::write(second.join("a.txt"), b"conflict").unwrap();
+    let dup_zip = dir.path().join("dup.zip");
+    assert!(
+        pack_archive(
+            &[first, second],
+            &dup_zip,
+            ArchiveFormat::Zip,
+            6,
+            false,
+            &cancel,
+            |_| {},
+        )
+        .is_err()
+    );
+}

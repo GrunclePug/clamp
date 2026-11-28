@@ -174,7 +174,7 @@ impl ImageFormat {
     /// Infer format from a file extension.
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
-            "png" => Some(Self::Png),
+            "png" | "apng" => Some(Self::Png),
             "jpg" | "jpeg" => Some(Self::Jpg),
             "webp" => Some(Self::Webp),
             "avif" => Some(Self::Avif),

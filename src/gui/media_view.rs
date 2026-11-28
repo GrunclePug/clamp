@@ -505,7 +505,8 @@ impl MediaWorkspace {
                         } else {
                             PathBuf::from(&self.output_path_text)
                         };
-                        let summary = format_plan_summary(probe, plan, &out_p);
+                        let summary =
+                            format_plan_summary(probe, plan, &out_p, self.output_path_custom);
                         ui.label(RichText::new(summary).monospace().size(11.0));
                     }
                     (_, Some(Err(msg))) => {

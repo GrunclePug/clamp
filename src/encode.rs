@@ -1,21 +1,23 @@
 //! Video and audio encoding execution with 2-pass VBR, HW backends, proportional retries, and strict size checks.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
 
 use crate::config::{HwBackend, VideoCodec};
 use crate::ffmpeg::{
-    CancelToken, ProgressUpdate, TempFileGuard, publish_temp_file, run_ffmpeg_with_progress,
-    sibling_temp_path, validate_output_safety,
+    CancelToken, ProgressUpdate, TempFileGuard, create_sibling_temp, publish_temp_file,
+    run_ffmpeg_with_progress, sibling_temp_path, validate_output_safety,
 };
 use crate::plan::{
     AudioPlan, MediaPlan, StreamCopyPlan, VideoPlan, compute_retry_video_bitrate,
-    validate_output_container,
+    validate_noop_copy_extension, validate_output_container,
 };
-use crate::probe::ProbeResult;
+use crate::probe::{ProbeResult, SubtitleStreamInfo};
 use crate::units::{BitsPerSec, Bytes};
 
 /// Maximum proportional retry attempts if an encode overshoots the target byte budget.
@@ -56,41 +58,57 @@ pub fn execute_av_plan<F>(
 where
     F: FnMut(ProgressUpdate),
 {
-    validate_output_container(plan, output_path)?;
     match plan {
-        MediaPlan::NoOpAlreadyFits { input_size, .. } => {
+        MediaPlan::NoOpAlreadyFits {
+            input_size,
+            target_size,
+        } => {
             if copy_if_already_fits {
-                let norm_ext = |p: &Path| {
-                    p.extension().and_then(|e| e.to_str()).map(|s| {
-                        match s.to_ascii_lowercase().as_str() {
-                            "jpeg" => "jpg".to_owned(),
-                            other => other.to_owned(),
-                        }
-                    })
-                };
-                if let (Some(src_ext), Some(dst_ext)) =
-                    (norm_ext(&probe.path), norm_ext(output_path))
-                    && src_ext != dst_ext
-                {
-                    bail!(
-                        "cannot copy unchanged .{src_ext} input to .{dst_ext} output (pass --force or --format/--codec to transcode)"
-                    );
-                }
                 validate_output_safety(&probe.path, output_path, overwrite)?;
-                let tmp = sibling_temp_path(output_path)?;
-                let mut guard = TempFileGuard::new(tmp);
-                fs::copy(&probe.path, guard.path()).with_context(|| {
-                    format!(
-                        "copy {} -> {}",
-                        probe.path.display(),
-                        guard.path().display()
-                    )
-                })?;
+                validate_noop_copy_extension(&probe.path, output_path)?;
+                let (mut tmp_file, mut guard) = create_sibling_temp(output_path)?;
+                let mut src = File::open(&probe.path)
+                    .with_context(|| format!("open {} for copy", probe.path.display()))?;
+                let mut copied = 0_u64;
+                {
+                    let mut out = BufWriter::new(&mut tmp_file);
+                    let mut buf = [0_u8; 64 * 1024];
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            bail!("operation cancelled");
+                        }
+                        let n = src
+                            .read(&mut buf)
+                            .with_context(|| format!("read {}", probe.path.display()))?;
+                        if n == 0 {
+                            break;
+                        }
+                        copied = copied.saturating_add(n as u64);
+                        if copied > target_size.as_u64() {
+                            bail!(
+                                "input grew beyond target size {} during copy ({} read); pass --force to re-encode",
+                                target_size.format_detailed(),
+                                Bytes(copied).format_detailed()
+                            );
+                        }
+                        out.write_all(&buf[..n])
+                            .with_context(|| format!("write temp {}", guard.path().display()))?;
+                    }
+                    out.flush()
+                        .with_context(|| format!("flush temp {}", guard.path().display()))?;
+                }
+                tmp_file
+                    .sync_all()
+                    .with_context(|| format!("sync temp {}", guard.path().display()))?;
+                drop(tmp_file);
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("operation cancelled");
+                }
                 publish_temp_file(&mut guard, output_path, overwrite)?;
                 return Ok(EncodeOutcome {
                     output_path: output_path.to_path_buf(),
-                    input_bytes: *input_size,
-                    output_bytes: *input_size,
+                    input_bytes: Bytes(copied),
+                    output_bytes: Bytes(copied),
                     skipped_already_fits: true,
                     retries: 0,
                     fell_back_to_software: false,
@@ -112,14 +130,17 @@ where
         }
         MediaPlan::StreamCopy(p) => {
             validate_output_safety(&probe.path, output_path, overwrite)?;
+            validate_output_container(plan, output_path)?;
             execute_stream_copy(probe, p, output_path, overwrite, cancel, &mut on_progress)
         }
         MediaPlan::Video(p) => {
             validate_output_safety(&probe.path, output_path, overwrite)?;
+            validate_output_container(plan, output_path)?;
             execute_video(probe, p, output_path, overwrite, cancel, &mut on_progress)
         }
         MediaPlan::Audio(p) => {
             validate_output_safety(&probe.path, output_path, overwrite)?;
+            validate_output_container(plan, output_path)?;
             execute_audio(probe, p, output_path, overwrite, cancel, &mut on_progress)
         }
         MediaPlan::Image(_) => {
@@ -142,6 +163,12 @@ where
     let tmp = sibling_temp_path(output_path)?;
     let mut guard = TempFileGuard::new(tmp);
 
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| plan.container_ext.clone());
+
     let mut args = vec![
         "-ss".to_owned(),
         format!("{:.6}", plan.start.as_f64()),
@@ -156,13 +183,14 @@ where
     if let Some(ai) = plan.audio_stream_index {
         args.extend(["-map".to_owned(), format!("0:{ai}")]);
     }
+    push_compatible_subtitle_maps(&mut args, &probe.subtitles, &ext, true);
     args.extend([
         "-c".to_owned(),
         "copy".to_owned(),
         "-avoid_negative_ts".to_owned(),
         "make_zero".to_owned(),
     ]);
-    if matches!(plan.container_ext.as_str(), "mp4" | "m4a" | "mov") {
+    if matches!(ext.as_str(), "mp4" | "m4a" | "mov") {
         args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
     }
     args.push(guard.path().to_string_lossy().into_owned());
@@ -428,6 +456,7 @@ fn build_video_pass1_args(probe: &ProbeResult, plan: &VideoPlan, log_prefix: &Pa
     }
     args.extend([
         "-an".to_owned(),
+        "-sn".to_owned(),
         "-f".to_owned(),
         "null".to_owned(),
         "-".to_owned(),
@@ -483,7 +512,7 @@ fn build_video_pass2_args(
         }
         VideoCodec::Av1 => {}
     }
-    push_video_audio_and_mux_args(&mut args, plan, out_path);
+    push_video_audio_and_mux_args(&mut args, probe, plan, out_path);
     args
 }
 
@@ -530,11 +559,72 @@ fn build_video_single_pass_args(
     if plan.codec == VideoCodec::Hevc {
         args.extend(["-tag:v".to_owned(), "hvc1".to_owned()]);
     }
-    push_video_audio_and_mux_args(&mut args, plan, out_path);
+    push_video_audio_and_mux_args(&mut args, probe, plan, out_path);
     args
 }
 
-fn push_video_audio_and_mux_args(args: &mut Vec<String>, plan: &VideoPlan, out_path: &Path) {
+/// Map subtitle streams compatible with `ext` alongside explicit video/audio maps.
+fn push_compatible_subtitle_maps(
+    args: &mut Vec<String>,
+    subtitles: &[SubtitleStreamInfo],
+    ext: &str,
+    stream_copy_only: bool,
+) {
+    if subtitles.is_empty() {
+        return;
+    }
+    let is_text_sub = |codec: &str| {
+        matches!(
+            codec,
+            "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text"
+        )
+    };
+    let mut mapped_any = false;
+    let mut need_mov_text_transcode = false;
+    for sub in subtitles {
+        let codec = sub.codec_name.as_str();
+        let ok = match ext {
+            "mkv" | "mka" | "mks" => true,
+            "mp4" | "m4v" | "mov" => {
+                if codec == "mov_text" {
+                    true
+                } else if !stream_copy_only && is_text_sub(codec) {
+                    need_mov_text_transcode = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            "webm" => codec == "webvtt",
+            _ => false,
+        };
+        if ok {
+            args.extend(["-map".to_owned(), format!("0:{}", sub.index)]);
+            mapped_any = true;
+        }
+    }
+    if mapped_any && !stream_copy_only {
+        let sub_codec = if need_mov_text_transcode {
+            "mov_text"
+        } else {
+            "copy"
+        };
+        args.extend(["-c:s".to_owned(), sub_codec.to_owned()]);
+    }
+}
+
+fn push_video_audio_and_mux_args(
+    args: &mut Vec<String>,
+    probe: &ProbeResult,
+    plan: &VideoPlan,
+    out_path: &Path,
+) {
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| plan.container_ext.clone());
+
     if let (Some(a), Some(ai)) = (&plan.audio, plan.audio_stream_index) {
         args.extend([
             "-map".to_owned(),
@@ -552,15 +642,11 @@ fn push_video_audio_and_mux_args(args: &mut Vec<String>, plan: &VideoPlan, out_p
     } else {
         args.push("-an".to_owned());
     }
+    push_compatible_subtitle_maps(args, &probe.subtitles, &ext, false);
     if plan.strip_metadata {
         args.extend(["-map_metadata".to_owned(), "-1".to_owned()]);
     }
-    let ext = out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| plan.container_ext.clone());
-    if ext == "mp4" {
+    if matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
         args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
     }
     args.push(out_path.to_string_lossy().into_owned());
@@ -608,7 +694,12 @@ where
         if plan.strip_metadata {
             args.extend(["-map_metadata".to_owned(), "-1".to_owned()]);
         }
-        if plan.container_ext == "m4a" {
+        let audio_ext = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| plan.container_ext.clone());
+        if matches!(audio_ext.as_str(), "m4a" | "mp4" | "mov") {
             args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
         }
         args.push(guard.path().to_string_lossy().into_owned());

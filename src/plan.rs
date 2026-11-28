@@ -459,8 +459,9 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
         return Ok(());
     };
     match plan {
-        MediaPlan::Video(p) => {
-            if ext == "webm" {
+        MediaPlan::Video(p) => match ext.as_str() {
+            "mp4" | "m4v" | "mov" | "mkv" => {}
+            "webm" => {
                 if !matches!(p.codec, VideoCodec::Vp9 | VideoCodec::Av1) {
                     return Err(PlanError::IncompatibleContainer {
                         detail: format!("{} video", p.codec.label()),
@@ -475,6 +476,59 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
                         container: ext,
                     });
                 }
+            }
+            _ => {
+                return Err(PlanError::IncompatibleContainer {
+                    detail: format!("{} video", p.codec.label()),
+                    container: ext,
+                });
+            }
+        },
+        MediaPlan::Audio(p) => {
+            let compatible = match p.codec {
+                AudioCodec::Aac => {
+                    matches!(ext.as_str(), "m4a" | "mp4" | "mov" | "aac" | "mkv" | "ts")
+                }
+                AudioCodec::Opus => {
+                    matches!(
+                        ext.as_str(),
+                        "opus" | "ogg" | "oga" | "webm" | "mka" | "mkv" | "mp4" | "m4a"
+                    )
+                }
+                AudioCodec::Mp3 => matches!(ext.as_str(), "mp3" | "mkv" | "mka" | "mp4"),
+            };
+            if !compatible {
+                return Err(PlanError::IncompatibleContainer {
+                    detail: format!("{} audio", p.codec.label()),
+                    container: ext,
+                });
+            }
+        }
+        MediaPlan::StreamCopy(p) => {
+            if p.video_stream_index.is_some()
+                && matches!(
+                    ext.as_str(),
+                    "wav"
+                        | "mp3"
+                        | "m4a"
+                        | "ogg"
+                        | "oga"
+                        | "opus"
+                        | "flac"
+                        | "aac"
+                        | "png"
+                        | "apng"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "gif"
+                        | "avif"
+                )
+            {
+                return Err(PlanError::IncompatibleContainer {
+                    detail: "video stream copy".to_owned(),
+                    container: ext,
+                });
             }
         }
         MediaPlan::Image(p) if p.is_animated => {
@@ -496,7 +550,31 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
                 });
             }
         }
-        _ => {}
+        MediaPlan::NoOpAlreadyFits { .. } => {}
+    }
+    Ok(())
+}
+
+/// Validate that an unchanged copy (`NoOpAlreadyFits` with an explicit output path) does not write
+/// source bytes under a conflicting file extension.
+pub fn validate_noop_copy_extension(src: &Path, dst: &Path) -> Result<(), PlanError> {
+    let norm_ext = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| match s.to_ascii_lowercase().as_str() {
+                "jpeg" => "jpg".to_owned(),
+                other => other.to_owned(),
+            })
+    };
+    if let (Some(src_ext), Some(dst_ext)) = (norm_ext(src), norm_ext(dst))
+        && src_ext != dst_ext
+    {
+        return Err(PlanError::IncompatibleContainer {
+            detail: format!(
+                "unchanged .{src_ext} copy (pass --force or --format/--codec to transcode)"
+            ),
+            container: dst_ext,
+        });
     }
     Ok(())
 }
@@ -1137,7 +1215,12 @@ fn default_audio_bitrate(codec: AudioCodec, mono: bool) -> BitsPerSec {
 }
 
 /// Format a human-readable summary of the planned operation for `--dry-run` and GUI readouts.
-pub fn format_plan_summary(probe: &ProbeResult, plan: &MediaPlan, output_path: &Path) -> String {
+pub fn format_plan_summary(
+    probe: &ProbeResult,
+    plan: &MediaPlan,
+    output_path: &Path,
+    copy_if_already_fits: bool,
+) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
         "Input:   {} ({})",
@@ -1150,9 +1233,15 @@ pub fn format_plan_summary(probe: &ProbeResult, plan: &MediaPlan, output_path: &
             input_size,
             target_size,
         } => {
-            lines.push(format!(
-                "Action:  Skip — input ({input_size}) already fits under target ({target_size}); pass --force to re-encode"
-            ));
+            if copy_if_already_fits {
+                lines.push(format!(
+                    "Action:  Copy — input ({input_size}) already fits under target ({target_size}); will copy unchanged to output (pass --force to re-encode)"
+                ));
+            } else {
+                lines.push(format!(
+                    "Action:  Skip — input ({input_size}) already fits under target ({target_size}); pass --force to re-encode"
+                ));
+            }
         }
         MediaPlan::StreamCopy(p) => {
             lines.push(format!(
@@ -1289,6 +1378,7 @@ mod tests {
                 duration_secs: Some(dur),
                 start_time: 0.0,
             }),
+            subtitles: Vec::new(),
             image: None,
         }
     }

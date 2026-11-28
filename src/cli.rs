@@ -555,8 +555,11 @@ fn run_media(args: &MediaArgs, cfg: &Config) -> Result<()> {
         .clone()
         .unwrap_or_else(|| plan.default_output_path(&probe.path));
     validate_output_container(&plan, &output_path)?;
+    if matches!(plan, MediaPlan::NoOpAlreadyFits { .. }) && explicit_output {
+        crate::plan::validate_noop_copy_extension(&probe.path, &output_path)?;
+    }
 
-    let summary = format_plan_summary(&probe, &plan, &output_path);
+    let summary = format_plan_summary(&probe, &plan, &output_path, explicit_output);
     eprintln!("{summary}");
     if args.dry_run {
         return Ok(());

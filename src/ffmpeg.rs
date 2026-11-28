@@ -1,6 +1,10 @@
 //! Safe `ffmpeg` subprocess execution, progress parsing, cancellation, and atomic output helpers.
 
-use std::fs;
+use std::collections::hash_map::RandomState;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
+use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,6 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use rustix::fs::{CWD, Mode, OFlags, openat};
+#[cfg(target_os = "linux")]
+use rustix::fs::{RenameFlags, renameat_with};
 
 /// Shared cancellation flag checked by long-running ffmpeg or archive workers.
 pub type CancelToken = Arc<AtomicBool>;
@@ -99,8 +107,9 @@ impl Drop for TempFileGuard {
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Create a unique sibling temp path preserving `output`'s file extension so `ffmpeg` infers the muxer.
-pub fn sibling_temp_path(output: &Path) -> Result<PathBuf> {
+/// Create an exclusively owned sibling temporary file with a random name (`O_CREAT | O_EXCL | O_NOFOLLOW`
+/// and umask-derived `0o666` permissions on Unix), preserving `output`'s extension for `ffmpeg`.
+pub fn create_sibling_temp(output: &Path) -> Result<(File, TempFileGuard)> {
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -113,8 +122,47 @@ pub fn sibling_temp_path(output: &Path) -> Result<PathBuf> {
         .filter(|e| !e.is_empty())
         .unwrap_or("tmp");
     let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(".clamp-tmp-{pid}-{seq}.{ext}")))
+
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rand = RandomState::new().hash_one((pid, seq, Instant::now()));
+        let candidate = parent.join(format!(".clamp-tmp-{pid}-{seq}-{rand:016x}.{ext}"));
+        #[cfg(unix)]
+        let open_res = openat(
+            CWD,
+            &candidate,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map(File::from)
+        .map_err(std::io::Error::from);
+        #[cfg(not(unix))]
+        let open_res = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate);
+
+        match open_res {
+            Ok(file) => return Ok((file, TempFileGuard::new(candidate))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("create sibling temp {}", candidate.display()));
+            }
+        }
+    }
+    bail!(
+        "failed to allocate unique temporary file in {}",
+        parent.display()
+    );
+}
+
+/// Reserve a unique sibling temp path preserving `output`'s file extension so `ffmpeg` infers the muxer.
+pub fn sibling_temp_path(output: &Path) -> Result<PathBuf> {
+    let (_file, mut guard) = create_sibling_temp(output)?;
+    let path = guard.path().to_path_buf();
+    guard.disarm();
+    Ok(path)
 }
 
 /// Verify that `output` does not alias `input` (even via symlinks), is not a symlink itself,
@@ -157,13 +205,14 @@ pub fn validate_output_safety(input: &Path, output: &Path, overwrite: bool) -> R
     Ok(())
 }
 
-/// Atomically publish `temp_guard` to `final_path`, enforcing no-clobber when `overwrite == false`.
+/// Atomically publish `temp_guard` to `final_path`, enforcing atomic no-clobber when `overwrite == false`.
 pub fn publish_temp_file(
     temp_guard: &mut TempFileGuard,
     final_path: &Path,
     overwrite: bool,
 ) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(final_path)
+    let existing_meta = fs::symlink_metadata(final_path).ok();
+    if let Some(meta) = &existing_meta
         && meta.file_type().is_symlink()
     {
         bail!(
@@ -172,6 +221,12 @@ pub fn publish_temp_file(
         );
     }
     if overwrite {
+        // Preserve ordinary file permissions when replacing an existing destination.
+        if let Some(meta) = &existing_meta
+            && meta.file_type().is_file()
+        {
+            let _ = fs::set_permissions(temp_guard.path(), meta.permissions());
+        }
         fs::rename(temp_guard.path(), final_path).with_context(|| {
             format!(
                 "rename {} -> {}",
@@ -183,7 +238,40 @@ pub fn publish_temp_file(
         return Ok(());
     }
 
-    // Atomic no-clobber publish via hard_link + remove temp (both live in the same directory).
+    // On Linux, prefer atomic RENAME_NOREPLACE (works even without hard-link support).
+    #[cfg(target_os = "linux")]
+    match renameat_with(
+        CWD,
+        temp_guard.path(),
+        CWD,
+        final_path,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {
+            temp_guard.disarm();
+            return Ok(());
+        }
+        Err(rustix::io::Errno::EXIST) => {
+            bail!(
+                "output {} already exists (pass --overwrite to replace it)",
+                final_path.display()
+            );
+        }
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            // Fall through to atomic hard_link + unlink below.
+        }
+        Err(e) => {
+            return Err(std::io::Error::from(e)).with_context(|| {
+                format!(
+                    "publish {} -> {}",
+                    temp_guard.path().display(),
+                    final_path.display()
+                )
+            });
+        }
+    }
+
+    // Atomic no-clobber publish via hard_link + remove temp (never fall back to racy rename).
     match fs::hard_link(temp_guard.path(), final_path) {
         Ok(()) => {
             let _ = fs::remove_file(temp_guard.path());
@@ -196,26 +284,9 @@ pub fn publish_temp_file(
                 final_path.display()
             );
         }
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            if fs::symlink_metadata(final_path).is_ok() {
-                bail!(
-                    "output {} already exists (pass --overwrite to replace it)",
-                    final_path.display()
-                );
-            }
-            fs::rename(temp_guard.path(), final_path).with_context(|| {
-                format!(
-                    "rename {} -> {}",
-                    temp_guard.path().display(),
-                    final_path.display()
-                )
-            })?;
-            temp_guard.disarm();
-            Ok(())
-        }
         Err(e) => Err(e).with_context(|| {
             format!(
-                "publish {} -> {}",
+                "atomic no-clobber publish {} -> {} failed (filesystem may not support RENAME_NOREPLACE or hard links)",
                 temp_guard.path().display(),
                 final_path.display()
             )

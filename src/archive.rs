@@ -1,19 +1,39 @@
 //! Pure-Rust `.zip` and `.tar.gz`/`.tgz` archiving and extraction using unified `zlib-rs`.
 
+use std::collections::HashSet;
+#[cfg(unix)]
+use std::collections::hash_map::RandomState;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs::{self, File};
+#[cfg(unix)]
+use std::hash::BuildHasher;
 use std::io::{self, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+#[cfg(unix)]
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+#[cfg(unix)]
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, fchmod, linkat, mkdirat, openat, renameat, statat,
+    unlinkat,
+};
+#[cfg(target_os = "linux")]
+use rustix::fs::{RenameFlags, renameat_with};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::config::ArchiveFormat;
-use crate::ffmpeg::{CancelToken, TempFileGuard, publish_temp_file, sibling_temp_path};
+use crate::ffmpeg::{CancelToken, create_sibling_temp, publish_temp_file};
 use crate::units::Bytes;
 
 /// Progress update emitted during archive pack or extract operations.
@@ -99,11 +119,14 @@ pub struct PackItem {
 }
 
 /// Plan items to be packed, preserving both regular files and directories (including empty ones).
+/// Duplicate directory paths (e.g. two folders sharing a basename) are deduplicated while file
+/// entries are kept intact so duplicate-file conflicts remain detected.
 pub fn collect_pack_items(inputs: &[PathBuf]) -> Result<Vec<PackItem>> {
     if inputs.is_empty() {
         bail!("no input files or directories specified");
     }
     let mut items = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     for raw in inputs {
         let meta =
             fs::symlink_metadata(raw).with_context(|| format!("stat input {}", raw.display()))?;
@@ -119,13 +142,15 @@ pub fn collect_pack_items(inputs: &[PathBuf]) -> Result<Vec<PackItem>> {
                 is_dir: false,
             });
         } else if meta.is_dir() {
-            items.push(PackItem {
-                disk_path: raw.clone(),
-                rel_path: base_name.clone(),
-                size_bytes: 0,
-                is_dir: true,
-            });
-            walk_dir(raw, &base_name, &mut items)?;
+            if seen_dirs.insert(base_name.clone()) {
+                items.push(PackItem {
+                    disk_path: raw.clone(),
+                    rel_path: base_name.clone(),
+                    size_bytes: 0,
+                    is_dir: true,
+                });
+            }
+            walk_dir(raw, &base_name, &mut items, &mut seen_dirs)?;
         } else {
             bail!("unsupported special file/symlink input {}", raw.display());
         }
@@ -133,7 +158,12 @@ pub fn collect_pack_items(inputs: &[PathBuf]) -> Result<Vec<PackItem>> {
     Ok(items)
 }
 
-fn walk_dir(disk_dir: &Path, archive_prefix: &Path, out: &mut Vec<PackItem>) -> Result<()> {
+fn walk_dir(
+    disk_dir: &Path,
+    archive_prefix: &Path,
+    out: &mut Vec<PackItem>,
+    seen_dirs: &mut HashSet<PathBuf>,
+) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(disk_dir)
         .with_context(|| format!("read directory {}", disk_dir.display()))?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -153,13 +183,15 @@ fn walk_dir(disk_dir: &Path, archive_prefix: &Path, out: &mut Vec<PackItem>) -> 
                 is_dir: false,
             });
         } else if meta.is_dir() {
-            out.push(PackItem {
-                disk_path: path.clone(),
-                rel_path: rel.clone(),
-                size_bytes: 0,
-                is_dir: true,
-            });
-            walk_dir(&path, &rel, out)?;
+            if seen_dirs.insert(rel.clone()) {
+                out.push(PackItem {
+                    disk_path: path.clone(),
+                    rel_path: rel.clone(),
+                    size_bytes: 0,
+                    is_dir: true,
+                });
+            }
+            walk_dir(&path, &rel, out, seen_dirs)?;
         }
         // Intentionally skip symlinks/FIFOs/sockets for safe portable archives.
     }
@@ -242,14 +274,11 @@ where
     let files_packed = items.iter().filter(|i| !i.is_dir).count();
     let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
 
-    let tmp = sibling_temp_path(output_path)?;
-    let mut guard = TempFileGuard::new(tmp);
+    let (file, mut guard) = create_sibling_temp(output_path)?;
 
     let mut bytes_done = 0_u64;
     match format {
         ArchiveFormat::Zip => {
-            let file = File::create(guard.path())
-                .with_context(|| format!("create temp zip {}", guard.path().display()))?;
             let mut writer = ZipWriter::new(BufWriter::new(file));
             let opts = if level == 0 {
                 SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
@@ -303,8 +332,6 @@ where
                 .context("sync temp zip")?;
         }
         ArchiveFormat::TarGz => {
-            let file = File::create(guard.path())
-                .with_context(|| format!("create temp tar.gz {}", guard.path().display()))?;
             let gz = GzEncoder::new(BufWriter::new(file), Compression::new(level));
             let mut builder = tar::Builder::new(gz);
             builder.follow_symlinks(false);
@@ -341,6 +368,9 @@ where
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        bail!("operation cancelled");
+    }
     let out_bytes = fs::metadata(guard.path())
         .context("stat packed archive")?
         .len();
@@ -489,6 +519,15 @@ where
         .with_context(|| format!("create destination directory {}", dest_dir.display()))?;
     let canon_dest = fs::canonicalize(dest_dir)
         .with_context(|| format!("canonicalize destination {}", dest_dir.display()))?;
+    #[cfg(unix)]
+    let root_fd = openat(
+        CWD,
+        &canon_dest,
+        OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+    .with_context(|| format!("open extraction root {}", canon_dest.display()))?;
 
     let mut files_extracted = 0_usize;
     let mut bytes_written = 0_u64;
@@ -513,21 +552,29 @@ where
                 let rel = entry.enclosed_name().with_context(|| {
                     format!("unsafe path traversal entry {raw_name:?} blocked (zip-slip)")
                 })?;
-                let out_path = canon_dest.join(&rel);
-                ensure_within_dest(&canon_dest, &out_path)?;
 
                 if entry.is_dir() {
-                    ensure_not_symlink(&out_path)?;
-                    fs::create_dir_all(&out_path)?;
+                    #[cfg(unix)]
+                    let _ = open_subdir_nofollow(root_fd.as_fd(), &rel, true)?;
+                    #[cfg(not(unix))]
+                    create_dir_within_dest(&canon_dest, &rel)?;
                     continue;
                 }
-                check_extract_dest_safety(&out_path, overwrite)?;
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let written = copy_bounded_atomic(
+                #[cfg(unix)]
+                let written = extract_file_under_root(
+                    root_fd.as_fd(),
+                    &canon_dest,
+                    &rel,
                     &mut entry,
-                    &out_path,
+                    limit.saturating_sub(bytes_written),
+                    overwrite,
+                    cancel,
+                )?;
+                #[cfg(not(unix))]
+                let written = extract_file_non_unix(
+                    &canon_dest,
+                    &rel,
+                    &mut entry,
                     limit.saturating_sub(bytes_written),
                     overwrite,
                     cancel,
@@ -569,21 +616,29 @@ where
                 }
                 let rel = sanitize_relative_path(&raw_path)
                     .with_context(|| format!("unsafe path traversal entry {raw_name:?} blocked"))?;
-                let out_path = canon_dest.join(&rel);
-                ensure_within_dest(&canon_dest, &out_path)?;
 
                 if kind.is_dir() {
-                    ensure_not_symlink(&out_path)?;
-                    fs::create_dir_all(&out_path)?;
+                    #[cfg(unix)]
+                    let _ = open_subdir_nofollow(root_fd.as_fd(), &rel, true)?;
+                    #[cfg(not(unix))]
+                    create_dir_within_dest(&canon_dest, &rel)?;
                     continue;
                 }
-                check_extract_dest_safety(&out_path, overwrite)?;
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let written = copy_bounded_atomic(
+                #[cfg(unix)]
+                let written = extract_file_under_root(
+                    root_fd.as_fd(),
+                    &canon_dest,
+                    &rel,
                     &mut entry,
-                    &out_path,
+                    limit.saturating_sub(bytes_written),
+                    overwrite,
+                    cancel,
+                )?;
+                #[cfg(not(unix))]
+                let written = extract_file_non_unix(
+                    &canon_dest,
+                    &rel,
+                    &mut entry,
                     limit.saturating_sub(bytes_written),
                     overwrite,
                     cancel,
@@ -608,86 +663,225 @@ where
     })
 }
 
-fn ensure_not_symlink(path: &Path) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to extract into existing symlink {}",
-            path.display()
-        );
-    }
-    Ok(())
+#[cfg(unix)]
+static EXTRACT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+struct DirTempGuard<'a> {
+    dir_fd: BorrowedFd<'a>,
+    name: Option<String>,
 }
 
-fn check_extract_dest_safety(dest_path: &Path, overwrite: bool) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(dest_path) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to write through existing symlink {}",
-                dest_path.display()
-            );
-        }
-        if !overwrite {
-            bail!(
-                "destination file {} already exists (pass --overwrite to replace)",
-                dest_path.display()
-            );
+#[cfg(unix)]
+impl<'a> DirTempGuard<'a> {
+    fn new(dir_fd: BorrowedFd<'a>, name: String) -> Self {
+        Self {
+            dir_fd,
+            name: Some(name),
         }
     }
-    Ok(())
+
+    fn name(&self) -> &str {
+        self.name.as_deref().expect("DirTempGuard name present")
+    }
+
+    fn disarm(&mut self) {
+        self.name = None;
+    }
 }
 
-fn ensure_within_dest(canon_dest: &Path, candidate: &Path) -> Result<()> {
-    if !candidate.starts_with(canon_dest) {
-        bail!(
-            "refusing to write outside destination directory: {}",
-            candidate.display()
-        );
+#[cfg(unix)]
+impl Drop for DirTempGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(name) = &self.name {
+            let _ = unlinkat(self.dir_fd, name, AtFlags::empty());
+        }
     }
-    // Check existing ancestor components (including dangling symlinks) for escape outside canon_dest.
-    let mut cur = candidate.parent();
-    while let Some(dir) = cur {
-        if let Ok(meta) = fs::symlink_metadata(dir) {
-            if meta.file_type().is_symlink() {
+}
+
+/// Walk `rel` component-by-component starting from `root_fd` using `O_DIRECTORY | O_NOFOLLOW`,
+/// creating missing intermediate directories via `mkdirat` when `create` is true.
+#[cfg(unix)]
+fn open_subdir_nofollow(root_fd: BorrowedFd<'_>, rel: &Path, create: bool) -> Result<OwnedFd> {
+    let mut current = openat(
+        root_fd,
+        ".",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+    .context("duplicate extraction root fd")?;
+
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            bail!("unsafe path component in archive entry {}", rel.display());
+        };
+        let next = match openat(
+            current.as_fd(),
+            seg,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) if create => {
+                match mkdirat(current.as_fd(), seg, Mode::from_raw_mode(0o777)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => {
+                        return Err(io::Error::from(e)).with_context(|| {
+                            format!(
+                                "create directory component {} in {}",
+                                seg.to_string_lossy(),
+                                rel.display()
+                            )
+                        });
+                    }
+                }
+                openat(
+                    current.as_fd(),
+                    seg,
+                    OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| match e {
+                    rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => anyhow::anyhow!(
+                        "refusing to extract through symlink or non-directory component {:?} in {}",
+                        seg.to_string_lossy(),
+                        rel.display()
+                    ),
+                    other => anyhow::Error::new(io::Error::from(other)).context(format!(
+                        "open directory component {:?}",
+                        seg.to_string_lossy()
+                    )),
+                })?
+            }
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
                 bail!(
-                    "destination ancestor {} is a symlink; refusing to extract through it",
-                    dir.display()
+                    "refusing to extract through symlink or non-directory component {:?} in {}",
+                    seg.to_string_lossy(),
+                    rel.display()
                 );
             }
-            let canon_ancestor = fs::canonicalize(dir)?;
-            if !canon_ancestor.starts_with(canon_dest) {
-                bail!(
-                    "destination ancestor {} escapes extraction directory {}",
-                    canon_ancestor.display(),
-                    canon_dest.display()
-                );
+            Err(e) => {
+                return Err(io::Error::from(e)).with_context(|| {
+                    format!(
+                        "open directory component {:?} in {}",
+                        seg.to_string_lossy(),
+                        rel.display()
+                    )
+                });
             }
-            break;
-        }
-        cur = dir.parent();
+        };
+        current = next;
     }
-    Ok(())
+    Ok(current)
 }
 
-/// Copy an archive entry into a sibling temp file first, publishing atomically only after
-/// the full bounded read succeeds (preserving any existing destination on limit/cancel/read errors).
-fn copy_bounded_atomic<R: Read>(
+#[cfg(unix)]
+fn extract_file_under_root<R: Read>(
+    root_fd: BorrowedFd<'_>,
+    canon_dest: &Path,
+    rel: &Path,
     reader: &mut R,
-    dest_path: &Path,
     remaining_limit: u64,
     overwrite: bool,
     cancel: &CancelToken,
 ) -> Result<u64> {
-    let parent = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("create temp file in {}", parent.display()))?;
+    let file_name = rel
+        .file_name()
+        .with_context(|| format!("archive file entry {} has no file name", rel.display()))?;
+    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent_fd = open_subdir_nofollow(root_fd, parent_rel, true)?;
+    let display_path = canon_dest.join(rel);
+    copy_bounded_under_dirfd(
+        parent_fd.as_fd(),
+        file_name,
+        &display_path,
+        reader,
+        remaining_limit,
+        overwrite,
+        cancel,
+    )
+}
+
+#[cfg(unix)]
+fn copy_bounded_under_dirfd<R: Read>(
+    parent_fd: BorrowedFd<'_>,
+    file_name: &OsStr,
+    display_path: &Path,
+    reader: &mut R,
+    remaining_limit: u64,
+    overwrite: bool,
+    cancel: &CancelToken,
+) -> Result<u64> {
+    let existing_mode = match statat(parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => match FileType::from_raw_mode(st.st_mode) {
+            FileType::Symlink => {
+                bail!(
+                    "refusing to write through existing symlink {}",
+                    display_path.display()
+                );
+            }
+            FileType::Directory => {
+                bail!(
+                    "destination {} is an existing directory",
+                    display_path.display()
+                );
+            }
+            ft => {
+                if !overwrite {
+                    bail!(
+                        "destination file {} already exists (pass --overwrite to replace)",
+                        display_path.display()
+                    );
+                }
+                (ft == FileType::RegularFile).then(|| Mode::from_raw_mode(st.st_mode & 0o777))
+            }
+        },
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(e) => {
+            return Err(io::Error::from(e))
+                .with_context(|| format!("stat destination {}", display_path.display()));
+        }
+    };
+
+    // Create an exclusively owned sibling temp file under the verified parent dirfd using 0o666
+    // so new files automatically inherit umask-derived permissions rather than 0600.
+    let pid = std::process::id();
+    let (tmp_fd, tmp_name) = {
+        let mut created: Option<(OwnedFd, String)> = None;
+        for _ in 0..64 {
+            let seq = EXTRACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let rand = RandomState::new().hash_one((pid, seq, Instant::now()));
+            let candidate = format!(".clamp-ext-{pid}-{seq}-{rand:016x}");
+            match openat(
+                parent_fd,
+                &candidate,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o666),
+            ) {
+                Ok(fd) => {
+                    created = Some((fd, candidate));
+                    break;
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(e) => {
+                    return Err(io::Error::from(e)).with_context(|| {
+                        format!(
+                            "create temp file under parent of {}",
+                            display_path.display()
+                        )
+                    });
+                }
+            }
+        }
+        created.context("failed to allocate unique extraction temp file")?
+    };
+
+    let mut guard = DirTempGuard::new(parent_fd, tmp_name);
+    let mut tmp_file = File::from(tmp_fd);
     let mut total = 0_u64;
     {
-        let mut out = BufWriter::new(tmp.as_file_mut());
+        let mut out = BufWriter::new(&mut tmp_file);
         let mut buf = [0_u8; 64 * 1024];
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -704,27 +898,176 @@ fn copy_bounded_atomic<R: Read>(
                 );
             }
             out.write_all(&buf[..n])
-                .with_context(|| format!("write temp for {}", dest_path.display()))?;
+                .with_context(|| format!("write temp for {}", display_path.display()))?;
         }
-        out.flush()
-            .map_err(|e| io::Error::new(e.kind(), format!("flush {}: {e}", dest_path.display())))?;
+        out.flush().map_err(|e| {
+            io::Error::new(e.kind(), format!("flush {}: {e}", display_path.display()))
+        })?;
     }
 
-    // Re-verify destination is not a symlink right before atomic publish.
-    ensure_not_symlink(dest_path)?;
+    // Preserve ordinary destination permissions when overwriting an existing regular file.
+    if overwrite && let Some(mode) = existing_mode {
+        fchmod(&tmp_file, mode)
+            .map_err(io::Error::from)
+            .with_context(|| format!("preserve permissions for {}", display_path.display()))?;
+    }
+    drop(tmp_file);
+
+    // Check cancellation immediately before publishing so cancelled jobs never overwrite destinations.
+    if cancel.load(Ordering::Relaxed) {
+        bail!("operation cancelled");
+    }
+
+    // Re-verify destination under parent_fd is not a symlink right before atomic publish.
+    if let Ok(st) = statat(parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
+        && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+    {
+        bail!(
+            "refusing to write through existing symlink {}",
+            display_path.display()
+        );
+    }
+
     if overwrite {
-        tmp.persist(dest_path)
-            .map_err(|e| e.error)
-            .with_context(|| format!("publish extracted file {}", dest_path.display()))?;
+        renameat(parent_fd, guard.name(), parent_fd, file_name)
+            .map_err(io::Error::from)
+            .with_context(|| format!("publish extracted file {}", display_path.display()))?;
+        guard.disarm();
+        return Ok(total);
+    }
+
+    #[cfg(target_os = "linux")]
+    match renameat_with(
+        parent_fd,
+        guard.name(),
+        parent_fd,
+        file_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {
+            guard.disarm();
+            return Ok(total);
+        }
+        Err(rustix::io::Errno::EXIST) => {
+            bail!(
+                "destination file {} already exists (pass --overwrite to replace)",
+                display_path.display()
+            );
+        }
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            // Fall through to linkat + unlinkat below.
+        }
+        Err(e) => {
+            return Err(io::Error::from(e))
+                .with_context(|| format!("publish extracted file {}", display_path.display()));
+        }
+    }
+
+    match linkat(
+        parent_fd,
+        guard.name(),
+        parent_fd,
+        file_name,
+        AtFlags::empty(),
+    ) {
+        Ok(()) => {
+            let _ = unlinkat(parent_fd, guard.name(), AtFlags::empty());
+            guard.disarm();
+            Ok(total)
+        }
+        Err(rustix::io::Errno::EXIST) => {
+            bail!(
+                "destination file {} already exists (pass --overwrite to replace)",
+                display_path.display()
+            );
+        }
+        Err(e) => Err(io::Error::from(e))
+            .with_context(|| format!("publish extracted file {}", display_path.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_dir_within_dest(canon_dest: &Path, rel: &Path) -> Result<()> {
+    let mut cur = canon_dest.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            bail!("unsafe path component in archive entry {}", rel.display());
+        };
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                bail!(
+                    "refusing to extract through symlink or non-directory {}",
+                    cur.display()
+                );
+            }
+        } else {
+            fs::create_dir(&cur)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn extract_file_non_unix<R: Read>(
+    canon_dest: &Path,
+    rel: &Path,
+    reader: &mut R,
+    remaining_limit: u64,
+    overwrite: bool,
+    cancel: &CancelToken,
+) -> Result<u64> {
+    if let Some(parent_rel) = rel.parent()
+        && !parent_rel.as_os_str().is_empty()
+    {
+        create_dir_within_dest(canon_dest, parent_rel)?;
+    }
+    let dest_path = canon_dest.join(rel);
+    if let Ok(meta) = fs::symlink_metadata(&dest_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to write through existing symlink {}",
+                dest_path.display()
+            );
+        }
+        if !overwrite {
+            bail!(
+                "destination file {} already exists (pass --overwrite to replace)",
+                dest_path.display()
+            );
+        }
+    }
+    let parent = dest_path.parent().unwrap_or(canon_dest);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut total = 0_u64;
+    {
+        let mut out = BufWriter::new(tmp.as_file_mut());
+        let mut buf = [0_u8; 64 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("operation cancelled");
+            }
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > remaining_limit {
+                bail!(
+                    "archive extraction exceeded maximum unpacked size limit (possible zip bomb)"
+                );
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.flush()?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        bail!("operation cancelled");
+    }
+    if overwrite {
+        tmp.persist(&dest_path).map_err(|e| e.error)?;
     } else {
-        tmp.persist_noclobber(dest_path)
-            .map_err(|e| e.error)
-            .with_context(|| {
-                format!(
-                    "destination file {} already exists (pass --overwrite to replace)",
-                    dest_path.display()
-                )
-            })?;
+        tmp.persist_noclobber(&dest_path).map_err(|e| e.error)?;
     }
     Ok(total)
 }

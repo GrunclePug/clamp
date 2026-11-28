@@ -10,7 +10,10 @@ use tempfile::TempDir;
 
 use clamp::config::{AudioCodec, Config, VideoCodec};
 use clamp::encode::execute_av_plan;
-use clamp::plan::{CompressRequest, MediaPlan, plan_media, validate_output_container};
+use clamp::plan::{
+    CompressRequest, MediaPlan, format_plan_summary, plan_media, validate_noop_copy_extension,
+    validate_output_container,
+};
 use clamp::probe::{MediaKind, nearest_keyframe_before, probe_keyframes, probe_path};
 use clamp::units::{Bytes, Seconds};
 
@@ -360,8 +363,169 @@ fn already_fits_copies_to_explicit_output_safely() {
         execute_av_plan(&probe, &plan, &explicit_out, false, true, &cancel, |_| {}).unwrap_err();
     assert!(err.to_string().contains("already exists"));
 
-    // Mismatched extension refuses raw copy.
+    // Mismatched extension refuses raw copy (both in dry-run validator and execution).
     let bad_ext = dir.path().join("wrong.mp3");
+    assert!(validate_noop_copy_extension(&input, &bad_ext).is_err());
     let err2 = execute_av_plan(&probe, &plan, &bad_ext, false, true, &cancel, |_| {}).unwrap_err();
-    assert!(err2.to_string().contains("cannot copy unchanged"));
+    assert!(err2.to_string().contains("unchanged .wav copy"));
+
+    // Dry-run summary distinguishes Copy vs Skip when explicit output is provided.
+    assert!(format_plan_summary(&probe, &plan, &explicit_out, true).contains("Action:  Copy"));
+    assert!(format_plan_summary(&probe, &plan, &explicit_out, false).contains("Action:  Skip"));
+
+    // Growing the input past the target after probing must fail instead of publishing an oversize file.
+    let small_target = Bytes::new(probe.file_size_bytes);
+    let tight_req = CompressRequest {
+        target_size: Some(small_target),
+        ..Default::default()
+    };
+    let tight_plan = plan_media(&probe, &tight_req, &cfg, None, None).unwrap();
+    let mut grown = fs::read(&input).unwrap();
+    grown.extend_from_slice(&[0_u8; 4096]);
+    fs::write(&input, &grown).unwrap();
+    let grown_out = dir.path().join("grown.wav");
+    let err3 = execute_av_plan(
+        &probe,
+        &tight_plan,
+        &grown_out,
+        false,
+        true,
+        &cancel,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err3.to_string().contains("grew beyond target"));
+    assert!(!grown_out.exists());
+
+    // Pre-cancelled explicit copy must abort without creating output.
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let cancelled_out = dir.path().join("cancelled.wav");
+    let err4 = execute_av_plan(
+        &probe,
+        &plan,
+        &cancelled_out,
+        false,
+        true,
+        &cancelled,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err4.to_string().contains("cancelled"));
+    assert!(!cancelled_out.exists());
+}
+
+#[test]
+fn rejects_incompatible_explicit_video_and_audio_containers() {
+    let dir = TempDir::new().unwrap();
+    let video = dir.path().join("vid.mp4");
+    let audio = dir.path().join("aud.wav");
+    gen_synthetic_video(&video, 2, 30);
+    gen_synthetic_audio(&audio, 2);
+
+    let cfg = Config::default();
+
+    let vprobe = probe_path(&video).unwrap();
+    let vplan = plan_media(
+        &vprobe,
+        &CompressRequest {
+            force: true,
+            ..Default::default()
+        },
+        &cfg,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(validate_output_container(&vplan, &dir.path().join("bad.wav")).is_err());
+    assert!(validate_output_container(&vplan, &dir.path().join("ok.mkv")).is_ok());
+
+    let aprobe = probe_path(&audio).unwrap();
+    let aplan = plan_media(
+        &aprobe,
+        &CompressRequest {
+            audio_codec: Some(AudioCodec::Aac),
+            force: true,
+            ..Default::default()
+        },
+        &cfg,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(validate_output_container(&aplan, &dir.path().join("bad.webm")).is_err());
+    assert!(validate_output_container(&aplan, &dir.path().join("ok.m4a")).is_ok());
+}
+
+#[test]
+fn lossless_mkv_trim_preserves_subtitle_stream() {
+    let dir = TempDir::new().unwrap();
+    let srt_path = dir.path().join("subs.srt");
+    fs::write(
+        &srt_path,
+        "1\n00:00:00,000 --> 00:00:03,000\nHello subtitle world\n",
+    )
+    .unwrap();
+
+    let mkv_in = dir.path().join("with_subs.mkv");
+    let mkv_out = dir.path().join("trimmed_subs.mkv");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=24:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4",
+            "-i",
+        ])
+        .arg(&srt_path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "srt",
+        ])
+        .arg(&mkv_in)
+        .status()
+        .expect("spawn ffmpeg for mkv with subtitles");
+    assert!(status.success());
+
+    let probe = probe_path(&mkv_in).unwrap();
+    assert_eq!(probe.subtitles.len(), 1, "expected probed subtitle stream");
+
+    let cfg = Config::default();
+    let req = CompressRequest {
+        start: Some(Seconds(0.0)),
+        end: Some(Seconds(2.5)),
+        copy: true,
+        ..Default::default()
+    };
+    let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    execute_av_plan(&probe, &plan, &mkv_out, false, false, &cancel, |_| {}).unwrap();
+
+    let out_probe = probe_path(&mkv_out).unwrap();
+    assert_eq!(
+        out_probe.subtitles.len(),
+        1,
+        "lossless MKV trim must preserve compatible subtitle streams"
+    );
 }

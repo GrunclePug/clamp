@@ -219,7 +219,9 @@ impl AudioClockState {
         let latency = self.latency_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         // Clamp interpolation to 85 ms so we advance smoothly between callbacks without runaway.
         let interp = since_cb_secs.min(0.085);
-        Some((start + (anchor_media - latency).max(0.0) + interp).max(start))
+        // Apply elapsed time and output latency before clamping so startup latency holds at `start`.
+        let media_offset = (anchor_media + interp - latency).max(0.0);
+        Some(start + media_offset)
     }
 
     /// Device sample rate in Hz.
@@ -1342,11 +1344,19 @@ mod tests {
     fn playback_clock_anchors_buffer_start_subtracts_latency_and_falls_back() {
         let audio = Arc::new(AudioClockState::new(48_000, 2));
         audio.reset(1, 10.0);
-        // First buffer: 1.0s of audio -> buffer starts at 0.0s, so anchor stays 10.0s (not 11.0s!).
+        // First buffer: starts at media offset 0.0s with 50 ms device latency.
+        // While elapsed < 50 ms, no sample has reached the speakers yet so position must stay at 10.0s.
         audio.record_callback(1, 48_000, Duration::from_millis(50));
+        let mut clock = PlaybackClock::audio_master(Arc::clone(&audio), 10.0);
+        thread::sleep(Duration::from_millis(12));
+        let p0 = clock.position_secs();
+        assert!(
+            (p0 - 10.0).abs() < 1e-6,
+            "first callback must hold at start during 50ms startup latency, got p0={p0}"
+        );
+
         // Second buffer: starts at 1.0s -> with 50ms latency, heard position is ~10.95s.
         audio.record_callback(1, 1024, Duration::from_millis(50));
-        let mut clock = PlaybackClock::audio_master(Arc::clone(&audio), 10.0);
         let p1 = clock.position_secs();
         assert!((10.94..=11.05).contains(&p1), "unexpected p1={p1}");
 
