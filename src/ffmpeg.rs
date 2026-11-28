@@ -150,9 +150,24 @@ pub(crate) fn open_dir_nofollow_from_root(canon_dir: &Path) -> Result<OwnedFd> {
 #[cfg(unix)]
 static STAGE_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
+struct StageDirCleanup<'a> {
+    parent_fd: BorrowedFd<'a>,
+    name: Option<String>,
+}
+
+#[cfg(unix)]
+impl Drop for StageDirCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(name) = &self.name {
+            let _ = unlinkat(self.parent_fd, name, AtFlags::REMOVEDIR);
+        }
+    }
+}
+
 /// Create a private `0700` staging directory under `parent_fd`, reopen it with `O_NOFOLLOW`, and
-/// verify via `fstat` that it is a real directory owned by the current effective UID with exact
-/// mode `0700`.
+/// verify via `fstat` that it is a real directory owned by the current effective UID with ordinary
+/// permissions `0700` (allowing an inherited setgid `02000` bit from setgid parent directories).
 #[cfg(unix)]
 pub(crate) fn create_verified_stage_dir(
     parent_fd: BorrowedFd<'_>,
@@ -178,49 +193,66 @@ pub(crate) fn create_verified_stage_dir(
         }
     }
     let stage_dir_name = created_name.context("failed to allocate staging directory")?;
-    let stage_fd = match openat(
+    let mut cleanup = StageDirCleanup {
+        parent_fd,
+        name: Some(stage_dir_name.clone()),
+    };
+    let stage_fd = openat(
         parent_fd,
         &stage_dir_name,
         OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(e) => {
-            let _ = unlinkat(parent_fd, &stage_dir_name, AtFlags::REMOVEDIR);
-            return Err(std::io::Error::from(e)).context("open staging directory fd");
-        }
-    };
+    )
+    .map_err(std::io::Error::from)
+    .context("open staging directory fd")?;
     let st = fstat(stage_fd.as_fd())
         .map_err(std::io::Error::from)
         .context("fstat staging directory fd")?;
     let euid = geteuid().as_raw();
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory
-        || st.st_uid != euid
-        || (st.st_mode & 0o7777) != 0o700
-    {
+    if st.st_uid != euid {
+        // Do not attempt to remove a directory owned by someone else.
+        cleanup.name = None;
         bail!(
-            "staging directory verification failed (unexpected owner/mode for {:?})",
+            "staging directory verification failed (unexpected owner for {:?})",
             stage_dir_name
         );
     }
+    // Allow inherited SGID (0o2000) under setgid parent dirs, while requiring exact 0700 ordinary
+    // bits and forbidding SUID (0o4000) and sticky (0o1000).
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory || (st.st_mode & 0o5777) != 0o700
+    {
+        bail!(
+            "staging directory verification failed (unexpected mode {:04o} for {:?})",
+            st.st_mode & 0o7777,
+            stage_dir_name
+        );
+    }
+    cleanup.name = None;
     Ok((stage_dir_name, stage_fd, st))
 }
 
 /// Protected same-filesystem staging directory (`0700` on Unix) holding one staged output file.
 ///
-/// Both external subprocesses (`ffmpeg -y`) and Rust writers write inside this verified private
-/// directory created strictly relative to the parent directory fd. On Linux, `staged_path()` binds
-/// directly to `/proc/<pid>/fd/<stage_fd>/<name>` so replacing the directory pathname in a shared
-/// writable parent cannot redirect FFmpeg outside staging.
+/// In-process writers operate strictly through directory descriptors (`stage_fd` and `parent_fd`)
+/// without requiring procfs. External `ffmpeg` callers resolve [`Self::ffmpeg_staged_path`], which
+/// on Linux binds directly to `/proc/<pid>/fd/<stage_fd>/<name>` after verifying device/inode match
+/// and on non-Linux Unix verifies the parent directory is private or sticky before returning a path.
 pub struct StagingOutput {
     #[cfg(not(unix))]
     _stage_dir: TempDir,
+    #[cfg(not(unix))]
+    staged_path: PathBuf,
     #[cfg(unix)]
     stage_dir_name: String,
     #[cfg(unix)]
     stage_fd: OwnedFd,
+    #[cfg(target_os = "linux")]
+    stage_dev: u64,
+    #[cfg(target_os = "linux")]
+    stage_ino: u64,
+    #[cfg(all(unix, not(target_os = "linux")))]
+    canon_parent: PathBuf,
     stage_name: String,
-    staged_path: PathBuf,
     #[cfg(unix)]
     parent_fd: OwnedFd,
     #[cfg(unix)]
@@ -267,36 +299,19 @@ impl StagingOutput {
             let parent_fd = open_dir_nofollow_from_root(&canon_parent)?;
             let (stage_dir_name, stage_fd, stage_st) =
                 create_verified_stage_dir(parent_fd.as_fd(), &canon_parent)?;
-
-            #[cfg(target_os = "linux")]
-            let staged_path = {
-                let proc_dir = PathBuf::from(format!(
-                    "/proc/{}/fd/{}",
-                    std::process::id(),
-                    stage_fd.as_raw_fd()
-                ));
-                let proc_st = rustix::fs::stat(&proc_dir)
-                    .map_err(std::io::Error::from)
-                    .with_context(|| {
-                        format!("verify procfs descriptor binding {}", proc_dir.display())
-                    })?;
-                if proc_st.st_dev != stage_st.st_dev || proc_st.st_ino != stage_st.st_ino {
-                    let _ = unlinkat(parent_fd.as_fd(), &stage_dir_name, AtFlags::REMOVEDIR);
-                    bail!("procfs descriptor path does not match verified staging directory");
-                }
-                proc_dir.join(&stage_name)
-            };
             #[cfg(not(target_os = "linux"))]
-            let staged_path = {
-                let _ = stage_st;
-                canon_parent.join(&stage_dir_name).join(&stage_name)
-            };
+            let _ = stage_st;
 
             Ok(Self {
                 stage_dir_name,
                 stage_fd,
+                #[cfg(target_os = "linux")]
+                stage_dev: stage_st.st_dev,
+                #[cfg(target_os = "linux")]
+                stage_ino: stage_st.st_ino,
+                #[cfg(all(unix, not(target_os = "linux")))]
+                canon_parent,
                 stage_name,
-                staged_path,
                 parent_fd,
                 dest_name: dest_file_name.to_os_string(),
                 dest_path: output.to_path_buf(),
@@ -311,16 +326,64 @@ impl StagingOutput {
             let staged_path = stage_dir.path().join(&stage_name);
             Ok(Self {
                 _stage_dir: stage_dir,
-                stage_name,
                 staged_path,
+                stage_name,
                 dest_path: output.to_path_buf(),
             })
         }
     }
 
-    /// Path of the staged file inside the private staging directory (safe to pass to `ffmpeg -y`).
-    pub fn staged_path(&self) -> &Path {
-        &self.staged_path
+    /// Resolve a safe path for external `ffmpeg -y` output bound to the verified staging directory.
+    ///
+    /// In-process writers should use [`Self::create_file`] instead so they never depend on procfs.
+    pub fn ffmpeg_staged_path(&self) -> Result<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let proc_dir = PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                self.stage_fd.as_raw_fd()
+            ));
+            let proc_st = rustix::fs::stat(&proc_dir)
+                .map_err(std::io::Error::from)
+                .with_context(|| {
+                    format!("verify procfs descriptor binding {}", proc_dir.display())
+                })?;
+            if proc_st.st_dev != self.stage_dev || proc_st.st_ino != self.stage_ino {
+                bail!("procfs descriptor path does not match verified staging directory");
+            }
+            Ok(proc_dir.join(&self.stage_name))
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            // On non-Linux Unix, verify the parent directory cannot have our staging directory
+            // replaced by another non-root user (either owner-private or sticky like /tmp).
+            let parent_st = fstat(self.parent_fd.as_fd())
+                .map_err(std::io::Error::from)
+                .with_context(|| {
+                    format!(
+                        "fstat destination parent directory {}",
+                        self.canon_parent.display()
+                    )
+                })?;
+            let euid = geteuid().as_raw();
+            let owner_private = parent_st.st_uid == euid && (parent_st.st_mode & 0o022) == 0;
+            let sticky_dir = (parent_st.st_mode & 0o1000) != 0;
+            if !owner_private && !sticky_dir {
+                bail!(
+                    "refusing to run ffmpeg in shared non-sticky directory {} where staging could be replaced",
+                    self.canon_parent.display()
+                );
+            }
+            Ok(self
+                .canon_parent
+                .join(&self.stage_dir_name)
+                .join(&self.stage_name))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(self.staged_path.clone())
+        }
     }
 
     /// Exclusively create and return an owned write handle for the staged file.
@@ -342,7 +405,7 @@ impl StagingOutput {
                 mode,
             )
             .map_err(std::io::Error::from)
-            .with_context(|| format!("create staged file {}", self.staged_path.display()))?;
+            .with_context(|| format!("create staged file for {}", self.dest_path.display()))?;
             Ok(File::from(fd))
         }
         #[cfg(not(unix))]
@@ -366,11 +429,11 @@ impl StagingOutput {
                 AtFlags::SYMLINK_NOFOLLOW,
             )
             .map_err(std::io::Error::from)
-            .with_context(|| format!("stat staged file {}", self.staged_path.display()))?;
+            .with_context(|| format!("stat staged output for {}", self.dest_path.display()))?;
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
                 bail!(
-                    "staged output {} is not a regular file",
-                    self.staged_path.display()
+                    "staged output for {} is not a regular file",
+                    self.dest_path.display()
                 );
             }
             Ok(st.st_size.max(0) as u64)
@@ -408,7 +471,7 @@ impl StagingOutput {
                 Mode::empty(),
             )
             .map_err(std::io::Error::from)
-            .with_context(|| format!("open staged output {}", self.staged_path.display()))?;
+            .with_context(|| format!("open staged output for {}", self.dest_path.display()))?;
 
             let existing_ordinary_mode = match statat(
                 self.parent_fd.as_fd(),
@@ -476,13 +539,7 @@ impl StagingOutput {
                     &self.dest_name,
                 )
                 .map_err(std::io::Error::from)
-                .with_context(|| {
-                    format!(
-                        "publish {} -> {}",
-                        self.staged_path.display(),
-                        self.dest_path.display()
-                    )
-                })?;
+                .with_context(|| format!("publish output {}", self.dest_path.display()))?;
                 return Ok(());
             }
 
@@ -509,13 +566,8 @@ impl StagingOutput {
                     // Fall through to atomic linkat + unlinkat below.
                 }
                 Err(e) => {
-                    return Err(std::io::Error::from(e)).with_context(|| {
-                        format!(
-                            "publish {} -> {}",
-                            self.staged_path.display(),
-                            self.dest_path.display()
-                        )
-                    });
+                    return Err(std::io::Error::from(e))
+                        .with_context(|| format!("publish output {}", self.dest_path.display()));
                 }
             }
 
@@ -545,8 +597,7 @@ impl StagingOutput {
                 }
                 Err(e) => Err(std::io::Error::from(e)).with_context(|| {
                     format!(
-                        "atomic no-clobber publish {} -> {} failed (filesystem may not support RENAME_NOREPLACE or hard links)",
-                        self.staged_path.display(),
+                        "atomic no-clobber publish {} failed (filesystem may not support RENAME_NOREPLACE or hard links)",
                         self.dest_path.display()
                     )
                 }),
@@ -806,7 +857,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let dst = dir.path().join("video.mp4");
         let staging = StagingOutput::new(&dst).unwrap();
-        let staged = staging.staged_path();
+        let staged = staging.ffmpeg_staged_path().unwrap();
         assert_eq!(staged.extension().and_then(|e| e.to_str()), Some("mp4"));
         #[cfg(target_os = "linux")]
         {
@@ -817,7 +868,20 @@ mod tests {
                 "Linux staging path must bind via procfs fd, got {s}"
             );
             let st = fstat(staging.stage_fd.as_fd()).unwrap();
-            assert_eq!(st.st_mode & 0o7777, 0o700, "staging dir must be 0700");
+            assert_eq!(st.st_mode & 0o5777, 0o700, "staging dir must be 0700");
+
+            // Verify setgid parent directory (02755 -> child staging dir 02700) succeeds.
+            let sgid_dir = dir.path().join("sgid_parent");
+            fs::create_dir_all(&sgid_dir).unwrap();
+            fs::set_permissions(&sgid_dir, fs::Permissions::from_mode(0o2755)).unwrap();
+            let sgid_dst = sgid_dir.join("out.bin");
+            let sgid_stage = StagingOutput::new(&sgid_dst).unwrap();
+            {
+                let mut f = sgid_stage.create_file(false).unwrap();
+                f.write_all(b"in-setgid-dir").unwrap();
+            }
+            sgid_stage.publish(false, None, None).unwrap();
+            assert_eq!(fs::read(&sgid_dst).unwrap(), b"in-setgid-dir");
 
             // Also verify searchable-only (0111) ancestor traversal works via O_PATH.
             let exec_only = dir.path().join("exec_only");

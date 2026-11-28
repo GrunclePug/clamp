@@ -107,15 +107,15 @@ where
                             );
                         }
                         out.write_all(&buf[..n]).with_context(|| {
-                            format!("write temp {}", staging.staged_path().display())
+                            format!("write staged copy for {}", output_path.display())
                         })?;
                     }
                     out.flush().with_context(|| {
-                        format!("flush temp {}", staging.staged_path().display())
+                        format!("flush staged copy for {}", output_path.display())
                     })?;
                     drop(out);
                     tmp_file.sync_all().with_context(|| {
-                        format!("sync temp {}", staging.staged_path().display())
+                        format!("sync staged copy for {}", output_path.display())
                     })?;
                 }
                 staging.publish(overwrite, src_ordinary_mode, Some(cancel))?;
@@ -206,7 +206,8 @@ where
     if matches!(ext.as_str(), "mp4" | "m4a" | "mov") {
         args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
     }
-    args.push(staging.staged_path().to_string_lossy().into_owned());
+    let staged_out = staging.ffmpeg_staged_path()?;
+    args.push(staged_out.to_string_lossy().into_owned());
 
     run_ffmpeg_with_progress(&args, plan.duration.as_f64(), 1, 1, cancel, on_progress)?;
 
@@ -245,6 +246,7 @@ where
     F: FnMut(ProgressUpdate),
 {
     let staging = StagingOutput::new(output_path)?;
+    let staged_out = staging.ffmpeg_staged_path()?;
     let pass_dir = TempDir::new().context("create temp dir for ffmpeg 2-pass logs")?;
 
     let mut cur_plan = plan.clone();
@@ -268,8 +270,7 @@ where
                 )?;
                 pass1_done = true;
             }
-            let p2_args =
-                build_video_pass2_args(probe, &cur_plan, &log_prefix, staging.staged_path());
+            let p2_args = build_video_pass2_args(probe, &cur_plan, &log_prefix, &staged_out);
             run_ffmpeg_with_progress(
                 &p2_args,
                 cur_plan.duration.as_f64(),
@@ -279,7 +280,7 @@ where
                 &mut *on_progress,
             )?;
         } else {
-            let args = build_video_single_pass_args(probe, &cur_plan, staging.staged_path());
+            let args = build_video_single_pass_args(probe, &cur_plan, &staged_out);
             run_ffmpeg_with_progress(
                 &args,
                 cur_plan.duration.as_f64(),
@@ -741,7 +742,8 @@ where
         if matches!(audio_ext.as_str(), "m4a" | "mp4" | "mov") {
             args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
         }
-        args.push(staging.staged_path().to_string_lossy().into_owned());
+        let staged_out = staging.ffmpeg_staged_path()?;
+        args.push(staged_out.to_string_lossy().into_owned());
 
         run_ffmpeg_with_progress(
             &args,

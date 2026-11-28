@@ -1158,6 +1158,7 @@ where
         &[1.0, 0.80, 0.65, 0.50, 0.35]
     };
 
+    let staged_out = staging.ffmpeg_staged_path()?;
     for &scale in scale_steps {
         let target_dims = if let Some(p) = plan.pinned_dimensions {
             p
@@ -1214,7 +1215,7 @@ where
             }
             _ => unreachable!("checked above"),
         }
-        args.push(staging.staged_path().to_string_lossy().into_owned());
+        args.push(staged_out.to_string_lossy().into_owned());
 
         run_ffmpeg_with_progress(
             &args,
