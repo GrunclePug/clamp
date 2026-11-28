@@ -1,0 +1,65 @@
+[package]
+name = "clamp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "CLI and GUI media compressor, trimmer, and archiver targeting exact file sizes"
+license = "MIT"
+repository = "https://github.com/grunclepug/clamp"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[features]
+default = ["gui"]
+gui = [
+    "dep:egui",
+    "dep:egui-wgpu",
+    "dep:egui-winit",
+    "dep:wgpu",
+    "dep:winit",
+    "dep:cpal",
+    "dep:rfd",
+]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+color_quant = "2.0.0"
+env_logger = { version = "0.11.12", default-features = false, features = ["auto-color", "humantime"] }
+fast_image_resize = { version = "6.2.0", features = ["image"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "rayon"] }
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+log = "0.4.35"
+png = { version = "0.18.1", features = ["zlib-rs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+toml = "1.2.3"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "time"] }
+
+# Optional GUI stack (omitted when built with --no-default-features)
+cpal = { version = "0.18.2", default-features = false, optional = true }
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts"], optional = true }
+egui-wgpu = { version = "0.37.0", default-features = false, optional = true }
+egui-winit = { version = "0.37.0", default-features = false, features = ["clipboard", "wayland", "x11"], optional = true }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"], optional = true }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"], optional = true }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"], optional = true }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = "thin"
