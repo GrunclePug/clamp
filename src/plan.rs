@@ -460,8 +460,8 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
     };
     match plan {
         MediaPlan::Video(p) => match ext.as_str() {
-            "mp4" | "m4v" | "mkv" | "ts" | "m2ts" | "avi" | "flv" => {}
-            "mov" => {
+            "mp4" | "m4v" | "mkv" | "avi" | "flv" => {}
+            "mov" | "ts" | "m2ts" | "mts" | "m2t" => {
                 if !matches!(p.codec, VideoCodec::H264 | VideoCodec::Hevc) {
                     return Err(PlanError::IncompatibleContainer {
                         detail: format!("{} video", p.codec.label()),

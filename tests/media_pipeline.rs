@@ -417,8 +417,24 @@ fn rejects_incompatible_explicit_video_and_audio_containers() {
     assert!(validate_output_container(&vplan, &dir.path().join("bad.mpd")).is_err());
     assert!(validate_output_container(&vplan, &dir.path().join("ok.mkv")).is_ok());
     assert!(validate_output_container(&vplan, &dir.path().join("ok.ts")).is_ok());
+    assert!(validate_output_container(&vplan, &dir.path().join("ok.mts")).is_ok());
 
-    // VP9 cannot be muxed into .mov (FFmpeg movenc rejects it).
+    // Stream copy also rejects multi-file HLS/DASH manifests.
+    let copy_plan = plan_media(
+        &vprobe,
+        &CompressRequest {
+            copy: true,
+            ..Default::default()
+        },
+        &cfg,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(validate_output_container(&copy_plan, &dir.path().join("bad.m3u8")).is_err());
+    assert!(validate_output_container(&copy_plan, &dir.path().join("bad.mpd")).is_err());
+
+    // VP9 cannot be muxed into .mov or MPEG-TS (.ts/.mts).
     let vp9_plan = plan_media(
         &vprobe,
         &CompressRequest {
@@ -432,6 +448,7 @@ fn rejects_incompatible_explicit_video_and_audio_containers() {
     )
     .unwrap();
     assert!(validate_output_container(&vp9_plan, &dir.path().join("bad.mov")).is_err());
+    assert!(validate_output_container(&vp9_plan, &dir.path().join("bad.ts")).is_err());
 
     let aprobe = probe_path(&audio).unwrap();
     let aplan = plan_media(
