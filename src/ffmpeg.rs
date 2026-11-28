@@ -10,8 +10,10 @@ use std::fs::{self, File};
 #[cfg(unix)]
 use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -26,11 +28,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 #[cfg(unix)]
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, fchmod, linkat, mkdirat, openat, renameat, statat,
-    unlinkat,
+    AtFlags, CWD, FileType, Mode, OFlags, Stat, fchmod, fstat, linkat, mkdirat, openat, renameat,
+    statat, unlinkat,
 };
 #[cfg(target_os = "linux")]
 use rustix::fs::{RenameFlags, renameat_with};
+#[cfg(unix)]
+use rustix::process::geteuid;
 #[cfg(not(unix))]
 use tempfile::TempDir;
 
@@ -90,11 +94,30 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Flags for no-follow directory traversal (`O_PATH` on Linux so searchable-only `0711` ancestors work).
+#[cfg(target_os = "linux")]
+pub(crate) const fn dir_traverse_oflags() -> OFlags {
+    OFlags::PATH
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC)
+}
+
+/// Flags for no-follow directory traversal on non-Linux Unix systems.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) const fn dir_traverse_oflags() -> OFlags {
+    OFlags::DIRECTORY
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC)
+}
+
 /// Walk an already-canonicalized absolute directory path component-by-component starting from `/`
-/// using `O_DIRECTORY | O_NOFOLLOW` so a substituted symlink cannot redirect the directory fd.
+/// using `O_DIRECTORY | O_NOFOLLOW` (plus `O_PATH` on Linux) so substituted symlinks cannot
+/// redirect the directory fd and searchable-only (`0711`) ancestors remain traversable.
 #[cfg(unix)]
 pub(crate) fn open_dir_nofollow_from_root(canon_dir: &Path) -> Result<OwnedFd> {
-    let mut current = openat(CWD, "/", OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+    let flags = dir_traverse_oflags();
+    let mut current = openat(CWD, "/", flags, Mode::empty())
         .map_err(std::io::Error::from)
         .context("open filesystem root directory")?;
 
@@ -102,24 +125,19 @@ pub(crate) fn open_dir_nofollow_from_root(canon_dir: &Path) -> Result<OwnedFd> {
         match comp {
             Component::RootDir => {}
             Component::Normal(seg) => {
-                current = openat(
-                    current.as_fd(),
-                    seg,
-                    OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| match e {
-                    rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => anyhow::anyhow!(
-                        "refusing to traverse symlink or non-directory component {:?} in {}",
-                        seg.to_string_lossy(),
-                        canon_dir.display()
-                    ),
-                    other => anyhow::Error::new(std::io::Error::from(other)).context(format!(
-                        "open directory component {:?} in {}",
-                        seg.to_string_lossy(),
-                        canon_dir.display()
-                    )),
-                })?;
+                current =
+                    openat(current.as_fd(), seg, flags, Mode::empty()).map_err(|e| match e {
+                        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => anyhow::anyhow!(
+                            "refusing to traverse symlink or non-directory component {:?} in {}",
+                            seg.to_string_lossy(),
+                            canon_dir.display()
+                        ),
+                        other => anyhow::Error::new(std::io::Error::from(other)).context(format!(
+                            "open directory component {:?} in {}",
+                            seg.to_string_lossy(),
+                            canon_dir.display()
+                        )),
+                    })?;
             }
             _ => {
                 bail!("non-canonical path component in {}", canon_dir.display());
@@ -132,12 +150,68 @@ pub(crate) fn open_dir_nofollow_from_root(canon_dir: &Path) -> Result<OwnedFd> {
 #[cfg(unix)]
 static STAGE_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Create a private `0700` staging directory under `parent_fd`, reopen it with `O_NOFOLLOW`, and
+/// verify via `fstat` that it is a real directory owned by the current effective UID with exact
+/// mode `0700`.
+#[cfg(unix)]
+pub(crate) fn create_verified_stage_dir(
+    parent_fd: BorrowedFd<'_>,
+    parent_label: &Path,
+) -> Result<(String, OwnedFd, Stat)> {
+    let pid = std::process::id();
+    let mut created_name: Option<String> = None;
+    for _ in 0..64 {
+        let seq = STAGE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rand = RandomState::new().hash_one((pid, seq, Instant::now()));
+        let candidate = format!(".clamp-stage-{pid}-{seq}-{rand:016x}");
+        match mkdirat(parent_fd, &candidate, Mode::from_raw_mode(0o700)) {
+            Ok(()) => {
+                created_name = Some(candidate);
+                break;
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(e) => {
+                return Err(std::io::Error::from(e)).with_context(|| {
+                    format!("create staging directory in {}", parent_label.display())
+                });
+            }
+        }
+    }
+    let stage_dir_name = created_name.context("failed to allocate staging directory")?;
+    let stage_fd = match openat(
+        parent_fd,
+        &stage_dir_name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = unlinkat(parent_fd, &stage_dir_name, AtFlags::REMOVEDIR);
+            return Err(std::io::Error::from(e)).context("open staging directory fd");
+        }
+    };
+    let st = fstat(stage_fd.as_fd())
+        .map_err(std::io::Error::from)
+        .context("fstat staging directory fd")?;
+    let euid = geteuid().as_raw();
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+        || st.st_uid != euid
+        || (st.st_mode & 0o7777) != 0o700
+    {
+        bail!(
+            "staging directory verification failed (unexpected owner/mode for {:?})",
+            stage_dir_name
+        );
+    }
+    Ok((stage_dir_name, stage_fd, st))
+}
+
 /// Protected same-filesystem staging directory (`0700` on Unix) holding one staged output file.
 ///
-/// Both external subprocesses (`ffmpeg -y`) and Rust writers write inside this private directory
-/// created strictly relative to the verified parent directory fd so symlinks cannot be substituted
-/// before open, permissions are applied through an owned file descriptor, and publication into the
-/// destination directory is atomic on the same filesystem.
+/// Both external subprocesses (`ffmpeg -y`) and Rust writers write inside this verified private
+/// directory created strictly relative to the parent directory fd. On Linux, `staged_path()` binds
+/// directly to `/proc/<pid>/fd/<stage_fd>/<name>` so replacing the directory pathname in a shared
+/// writable parent cannot redirect FFmpeg outside staging.
 pub struct StagingOutput {
     #[cfg(not(unix))]
     _stage_dir: TempDir,
@@ -167,8 +241,8 @@ impl Drop for StagingOutput {
 }
 
 impl StagingOutput {
-    /// Allocate a private (`0700` on Unix) same-filesystem staging directory next to `output`,
-    /// preserving `output`'s extension on the staged filename so `ffmpeg` infers the requested muxer.
+    /// Allocate a verified private (`0700` on Unix) same-filesystem staging directory next to
+    /// `output`, preserving `output`'s extension on the staged filename so `ffmpeg` infers the muxer.
     pub fn new(output: &Path) -> Result<Self> {
         let parent = output
             .parent()
@@ -191,39 +265,33 @@ impl StagingOutput {
             let canon_parent = fs::canonicalize(parent)
                 .with_context(|| format!("canonicalize output directory {}", parent.display()))?;
             let parent_fd = open_dir_nofollow_from_root(&canon_parent)?;
-            let pid = std::process::id();
-            let mut created_name: Option<String> = None;
-            for _ in 0..64 {
-                let seq = STAGE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-                let rand = RandomState::new().hash_one((pid, seq, Instant::now()));
-                let candidate = format!(".clamp-stage-{pid}-{seq}-{rand:016x}");
-                match mkdirat(parent_fd.as_fd(), &candidate, Mode::from_raw_mode(0o700)) {
-                    Ok(()) => {
-                        created_name = Some(candidate);
-                        break;
-                    }
-                    Err(rustix::io::Errno::EXIST) => continue,
-                    Err(e) => {
-                        return Err(std::io::Error::from(e)).with_context(|| {
-                            format!("create staging directory in {}", canon_parent.display())
-                        });
-                    }
-                }
-            }
-            let stage_dir_name = created_name.context("failed to allocate staging directory")?;
-            let stage_fd = match openat(
-                parent_fd.as_fd(),
-                &stage_dir_name,
-                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(fd) => fd,
-                Err(e) => {
+            let (stage_dir_name, stage_fd, stage_st) =
+                create_verified_stage_dir(parent_fd.as_fd(), &canon_parent)?;
+
+            #[cfg(target_os = "linux")]
+            let staged_path = {
+                let proc_dir = PathBuf::from(format!(
+                    "/proc/{}/fd/{}",
+                    std::process::id(),
+                    stage_fd.as_raw_fd()
+                ));
+                let proc_st = rustix::fs::stat(&proc_dir)
+                    .map_err(std::io::Error::from)
+                    .with_context(|| {
+                        format!("verify procfs descriptor binding {}", proc_dir.display())
+                    })?;
+                if proc_st.st_dev != stage_st.st_dev || proc_st.st_ino != stage_st.st_ino {
                     let _ = unlinkat(parent_fd.as_fd(), &stage_dir_name, AtFlags::REMOVEDIR);
-                    return Err(std::io::Error::from(e)).context("open staging directory fd");
+                    bail!("procfs descriptor path does not match verified staging directory");
                 }
+                proc_dir.join(&stage_name)
             };
-            let staged_path = canon_parent.join(&stage_dir_name).join(&stage_name);
+            #[cfg(not(target_os = "linux"))]
+            let staged_path = {
+                let _ = stage_st;
+                canon_parent.join(&stage_dir_name).join(&stage_name)
+            };
+
             Ok(Self {
                 stage_dir_name,
                 stage_fd,
@@ -449,6 +517,13 @@ impl StagingOutput {
                         )
                     });
                 }
+            }
+
+            // Recheck cancellation immediately before fallback linkat.
+            if let Some(token) = cancel
+                && token.load(Ordering::Relaxed)
+            {
+                bail!("operation cancelled");
             }
 
             match linkat(
@@ -733,16 +808,34 @@ mod tests {
         let staging = StagingOutput::new(&dst).unwrap();
         let staged = staging.staged_path();
         assert_eq!(staged.extension().and_then(|e| e.to_str()), Some("mp4"));
-        assert_eq!(staged.parent().and_then(Path::parent), Some(dir.path()));
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::PermissionsExt;
-            let stage_mode = fs::metadata(staged.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(stage_mode, 0o700, "staging directory must be 0700");
+            let s = staged.to_string_lossy();
+            assert!(
+                s.starts_with(&format!("/proc/{}/fd/", std::process::id())),
+                "Linux staging path must bind via procfs fd, got {s}"
+            );
+            let st = fstat(staging.stage_fd.as_fd()).unwrap();
+            assert_eq!(st.st_mode & 0o7777, 0o700, "staging dir must be 0700");
+
+            // Also verify searchable-only (0111) ancestor traversal works via O_PATH.
+            let exec_only = dir.path().join("exec_only");
+            let leaf = exec_only.join("sub");
+            fs::create_dir_all(&leaf).unwrap();
+            fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o111)).unwrap();
+            let leaf_dst = leaf.join("out.bin");
+            let leaf_stage = StagingOutput::new(&leaf_dst);
+            let publish_res = leaf_stage.and_then(|st_out| {
+                {
+                    let mut f = st_out.create_file(false)?;
+                    f.write_all(b"through-0111")?;
+                }
+                st_out.publish(false, None, None)
+            });
+            fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o755)).unwrap();
+            publish_res.expect("O_PATH traversal should succeed through 0111 ancestor");
+            assert_eq!(fs::read(&leaf_dst).unwrap(), b"through-0111");
         }
     }
 

@@ -171,7 +171,9 @@ where
 
     let staging = StagingOutput::new(&final_output_path)?;
     {
-        let mut f = staging.create_file(overwrite)?;
+        // Always stage with umask-derived permissions inside the verified 0700 staging dir;
+        // `publish` preserves existing file permissions when overwriting an existing file.
+        let mut f = staging.create_file(false)?;
         f.write_all(&final_bytes).context("write temp image")?;
         f.sync_all().context("sync temp image")?;
     }

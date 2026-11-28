@@ -576,7 +576,7 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
                 }
                 "ogg" | "ogv" => {
                     if let Some(vc) = vcodec
-                        && !matches!(vc, "theora" | "vp8" | "av1")
+                        && !matches!(vc, "theora" | "vp8")
                     {
                         return Err(PlanError::IncompatibleContainer {
                             detail: format!("{vc} video stream copy"),
@@ -612,7 +612,7 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
                 }
                 "m4a" => {
                     if let Some(ac) = acodec
-                        && !matches!(ac, "aac" | "alac")
+                        && !matches!(ac, "aac" | "alac" | "ac3")
                     {
                         return Err(PlanError::IncompatibleContainer {
                             detail: format!("{ac} audio stream copy"),

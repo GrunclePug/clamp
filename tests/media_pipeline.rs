@@ -500,7 +500,7 @@ fn rejects_incompatible_explicit_video_and_audio_containers() {
     assert!(validate_output_container(&opus_plan, &dir.path().join("bad.m4a")).is_err());
     assert!(validate_output_container(&opus_plan, &dir.path().join("ok.ogg")).is_ok());
 
-    // Valid Theora .ogg stream copy must be allowed with its default .ogg container.
+    // Valid Theora .ogg stream copy is allowed, AV1 .ogg is rejected, and AC-3 .m4a is allowed.
     let ogg_copy_plan = MediaPlan::StreamCopy(clamp::plan::StreamCopyPlan {
         video_stream_index: Some(0),
         audio_stream_index: Some(1),
@@ -516,6 +516,38 @@ fn rejects_incompatible_explicit_video_and_audio_containers() {
         warnings: Vec::new(),
     });
     assert!(validate_output_container(&ogg_copy_plan, &dir.path().join("clip.ogg")).is_ok());
+
+    let av1_ogg_copy_plan = MediaPlan::StreamCopy(clamp::plan::StreamCopyPlan {
+        video_stream_index: Some(0),
+        audio_stream_index: None,
+        video_codec_name: Some("av1".to_owned()),
+        audio_codec_name: None,
+        start: Seconds(0.0),
+        end: Seconds(2.0),
+        snapped_start: None,
+        duration: Seconds(2.0),
+        target_size: None,
+        estimated_size: Bytes(10_000),
+        container_ext: "ogg".to_owned(),
+        warnings: Vec::new(),
+    });
+    assert!(validate_output_container(&av1_ogg_copy_plan, &dir.path().join("bad.ogg")).is_err());
+
+    let ac3_m4a_copy_plan = MediaPlan::StreamCopy(clamp::plan::StreamCopyPlan {
+        video_stream_index: None,
+        audio_stream_index: Some(0),
+        video_codec_name: None,
+        audio_codec_name: Some("ac3".to_owned()),
+        start: Seconds(0.0),
+        end: Seconds(2.0),
+        snapped_start: None,
+        duration: Seconds(2.0),
+        target_size: None,
+        estimated_size: Bytes(10_000),
+        container_ext: "m4a".to_owned(),
+        warnings: Vec::new(),
+    });
+    assert!(validate_output_container(&ac3_m4a_copy_plan, &dir.path().join("ok.m4a")).is_ok());
 }
 
 #[test]

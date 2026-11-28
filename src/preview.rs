@@ -1360,23 +1360,24 @@ mod tests {
             "expected 10.010s at 60ms elapsed with 50ms latency, got {p_after}"
         );
 
-        // Second buffer: starts at 1.0s -> with 50ms latency, heard position is ~10.95s.
+        // Second buffer: starts at 1.0s -> with 50ms latency, heard position at elapsed=0 is 10.95s.
         audio.record_callback(1, 1024, Duration::from_millis(50));
-        let mut clock = PlaybackClock::audio_master(Arc::clone(&audio), 10.0);
-        let p1 = clock.position_secs();
-        assert!((10.94..=11.05).contains(&p1), "unexpected p1={p1}");
+        let p1 = audio.position_secs_at_elapsed(0.0).unwrap();
+        assert!((p1 - 10.95).abs() < 1e-6, "unexpected p1={p1}");
 
         // Underrun callback with 0 consumed frames must NOT advance anchor or cause drift.
         audio.record_callback(1, 0, Duration::from_millis(50));
-        let p_underrun = clock.position_secs();
-        assert!((p_underrun - p1).abs() < 0.05);
+        let p_underrun = audio.position_secs_at_elapsed(0.0).unwrap();
+        assert!((p_underrun - p1).abs() < 1e-6);
 
         // Kill audio -> seamless transition to monotonic fallback without jumping backward.
+        let mut clock = PlaybackClock::audio_master(Arc::clone(&audio), 10.0);
+        let before_fallback = clock.position_secs();
         audio.mark_dead();
         let p2 = clock.position_secs();
         assert!(
-            p2 >= p_underrun,
-            "clock jumped backward on fallback: {p2} < {p_underrun}"
+            p2 >= before_fallback,
+            "clock jumped backward on fallback: {p2} < {before_fallback}"
         );
         assert!(matches!(clock, PlaybackClock::Monotonic { .. }));
     }

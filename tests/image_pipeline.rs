@@ -400,4 +400,33 @@ fn lossless_webp_preserves_exif_and_oversized_jpeg_exif_reports_loss() {
         .into_decoder()
         .unwrap();
     assert!(dec.exif_metadata().unwrap().is_some());
+
+    // 3. New static image written with overwrite=true must inherit umask-derived permissions (not 0600).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let baseline = dir.path().join("umask_probe.tmp");
+        std::fs::write(&baseline, b"x").unwrap();
+        let expected_mode = std::fs::metadata(&baseline).unwrap().permissions().mode() & 0o777;
+
+        let new_with_overwrite = dir.path().join("new_overwrite.webp");
+        execute_image_plan(
+            &small_probe,
+            &webp_plan,
+            &new_with_overwrite,
+            true,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let actual_mode = std::fs::metadata(&new_with_overwrite)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            actual_mode, expected_mode,
+            "new static image with --overwrite should get umask-derived mode {expected_mode:o}, got {actual_mode:o}"
+        );
+    }
 }

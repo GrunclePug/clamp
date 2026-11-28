@@ -598,8 +598,10 @@ fn push_compatible_subtitle_maps(
                 | "ass"
                 | "ssa"
                 | "webvtt"
+                | "text"
                 | "dvd_subtitle"
                 | "hdmv_pgs_subtitle"
+                | "hdmv_text_subtitle"
                 | "dvb_subtitle"
                 | "arib_caption"
         )

@@ -2,21 +2,13 @@
 
 use std::collections::HashSet;
 #[cfg(unix)]
-use std::collections::hash_map::RandomState;
-#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs::{self, File};
-#[cfg(unix)]
-use std::hash::BuildHasher;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
-#[cfg(unix)]
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-#[cfg(unix)]
-use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
@@ -32,9 +24,9 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::config::ArchiveFormat;
-#[cfg(unix)]
-use crate::ffmpeg::open_dir_nofollow_from_root;
 use crate::ffmpeg::{CancelToken, StagingOutput};
+#[cfg(unix)]
+use crate::ffmpeg::{create_verified_stage_dir, dir_traverse_oflags, open_dir_nofollow_from_root};
 use crate::units::Bytes;
 
 /// Progress update emitted during archive pack or extract operations.
@@ -656,64 +648,35 @@ where
 }
 
 #[cfg(unix)]
-static EXTRACT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(unix)]
-struct DirTempGuard<'a> {
-    dir_fd: BorrowedFd<'a>,
-    name: Option<String>,
+struct ExtractStageGuard<'a> {
+    parent_fd: BorrowedFd<'a>,
+    stage_dir_name: String,
+    stage_fd: OwnedFd,
+    entry_name: &'static str,
 }
 
 #[cfg(unix)]
-impl<'a> DirTempGuard<'a> {
-    fn new(dir_fd: BorrowedFd<'a>, name: String) -> Self {
-        Self {
-            dir_fd,
-            name: Some(name),
-        }
-    }
-
-    fn name(&self) -> &str {
-        self.name.as_deref().expect("DirTempGuard name present")
-    }
-
-    fn disarm(&mut self) {
-        self.name = None;
-    }
-}
-
-#[cfg(unix)]
-impl Drop for DirTempGuard<'_> {
+impl Drop for ExtractStageGuard<'_> {
     fn drop(&mut self) {
-        if let Some(name) = &self.name {
-            let _ = unlinkat(self.dir_fd, name, AtFlags::empty());
-        }
+        let _ = unlinkat(self.stage_fd.as_fd(), self.entry_name, AtFlags::empty());
+        let _ = unlinkat(self.parent_fd, &self.stage_dir_name, AtFlags::REMOVEDIR);
     }
 }
 
-/// Walk `rel` component-by-component starting from `root_fd` using `O_DIRECTORY | O_NOFOLLOW`,
-/// creating missing intermediate directories via `mkdirat` when `create` is true.
+/// Walk `rel` component-by-component starting from `root_fd` using `O_DIRECTORY | O_NOFOLLOW`
+/// (plus `O_PATH` on Linux), creating missing intermediate directories via `mkdirat` when `create` is true.
 #[cfg(unix)]
 fn open_subdir_nofollow(root_fd: BorrowedFd<'_>, rel: &Path, create: bool) -> Result<OwnedFd> {
-    let mut current = openat(
-        root_fd,
-        ".",
-        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)
-    .context("duplicate extraction root fd")?;
+    let flags = dir_traverse_oflags();
+    let mut current = openat(root_fd, ".", flags, Mode::empty())
+        .map_err(io::Error::from)
+        .context("duplicate extraction root fd")?;
 
     for comp in rel.components() {
         let Component::Normal(seg) = comp else {
             bail!("unsafe path component in archive entry {}", rel.display());
         };
-        let next = match openat(
-            current.as_fd(),
-            seg,
-            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
+        let next = match openat(current.as_fd(), seg, flags, Mode::empty()) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::NOENT) if create => {
                 match mkdirat(current.as_fd(), seg, Mode::from_raw_mode(0o777)) {
@@ -728,13 +691,7 @@ fn open_subdir_nofollow(root_fd: BorrowedFd<'_>, rel: &Path, create: bool) -> Re
                         });
                     }
                 }
-                openat(
-                    current.as_fd(),
-                    seg,
-                    OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| match e {
+                openat(current.as_fd(), seg, flags, Mode::empty()).map_err(|e| match e {
                     rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => anyhow::anyhow!(
                         "refusing to extract through symlink or non-directory component {:?} in {}",
                         seg.to_string_lossy(),
@@ -836,47 +793,30 @@ fn copy_bounded_under_dirfd<R: Read>(
         }
     };
 
-    // Create an exclusively owned sibling temp file under the verified parent dirfd.
-    // Overwrites stage privately at 0o600 until the destination's ordinary mode is applied via
-    // fchmod, preventing transient exposure of private file contents; new files use 0o666 so the
-    // kernel applies umask-derived permissions.
-    let initial_mode = if overwrite && existing_mode.is_some() {
-        Mode::from_raw_mode(0o600)
-    } else {
-        Mode::from_raw_mode(0o666)
+    // Stage inside a verified private 0700 directory under `parent_fd` so contents are never
+    // exposed during extraction even if another process concurrently creates a private destination.
+    let parent_label = display_path.parent().unwrap_or(display_path);
+    let (stage_dir_name, stage_fd, _) = create_verified_stage_dir(parent_fd, parent_label)?;
+    let stage = ExtractStageGuard {
+        parent_fd,
+        stage_dir_name,
+        stage_fd,
+        entry_name: "entry",
     };
-    let pid = std::process::id();
-    let (tmp_fd, tmp_name) = {
-        let mut created: Option<(OwnedFd, String)> = None;
-        for _ in 0..64 {
-            let seq = EXTRACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let rand = RandomState::new().hash_one((pid, seq, Instant::now()));
-            let candidate = format!(".clamp-ext-{pid}-{seq}-{rand:016x}");
-            match openat(
-                parent_fd,
-                &candidate,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                initial_mode,
-            ) {
-                Ok(fd) => {
-                    created = Some((fd, candidate));
-                    break;
-                }
-                Err(rustix::io::Errno::EXIST) => continue,
-                Err(e) => {
-                    return Err(io::Error::from(e)).with_context(|| {
-                        format!(
-                            "create temp file under parent of {}",
-                            display_path.display()
-                        )
-                    });
-                }
-            }
-        }
-        created.context("failed to allocate unique extraction temp file")?
-    };
+    let tmp_fd = openat(
+        stage.stage_fd.as_fd(),
+        stage.entry_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o666),
+    )
+    .map_err(io::Error::from)
+    .with_context(|| {
+        format!(
+            "create staged extraction file for {}",
+            display_path.display()
+        )
+    })?;
 
-    let mut guard = DirTempGuard::new(parent_fd, tmp_name);
     let mut tmp_file = File::from(tmp_fd);
     let mut total = 0_u64;
     {
@@ -944,25 +884,26 @@ fn copy_bounded_under_dirfd<R: Read>(
     }
 
     if overwrite {
-        renameat(parent_fd, guard.name(), parent_fd, file_name)
-            .map_err(io::Error::from)
-            .with_context(|| format!("publish extracted file {}", display_path.display()))?;
-        guard.disarm();
+        renameat(
+            stage.stage_fd.as_fd(),
+            stage.entry_name,
+            parent_fd,
+            file_name,
+        )
+        .map_err(io::Error::from)
+        .with_context(|| format!("publish extracted file {}", display_path.display()))?;
         return Ok(total);
     }
 
     #[cfg(target_os = "linux")]
     match renameat_with(
-        parent_fd,
-        guard.name(),
+        stage.stage_fd.as_fd(),
+        stage.entry_name,
         parent_fd,
         file_name,
         RenameFlags::NOREPLACE,
     ) {
-        Ok(()) => {
-            guard.disarm();
-            return Ok(total);
-        }
+        Ok(()) => return Ok(total),
         Err(rustix::io::Errno::EXIST) => {
             bail!(
                 "destination file {} already exists (pass --overwrite to replace)",
@@ -978,16 +919,20 @@ fn copy_bounded_under_dirfd<R: Read>(
         }
     }
 
+    // Recheck cancellation immediately before fallback linkat.
+    if cancel.load(Ordering::Relaxed) {
+        bail!("operation cancelled");
+    }
+
     match linkat(
-        parent_fd,
-        guard.name(),
+        stage.stage_fd.as_fd(),
+        stage.entry_name,
         parent_fd,
         file_name,
         AtFlags::empty(),
     ) {
         Ok(()) => {
-            let _ = unlinkat(parent_fd, guard.name(), AtFlags::empty());
-            guard.disarm();
+            let _ = unlinkat(stage.stage_fd.as_fd(), stage.entry_name, AtFlags::empty());
             Ok(total)
         }
         Err(rustix::io::Errno::EXIST) => {
