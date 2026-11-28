@@ -90,6 +90,7 @@ fn jpeg_binary_search_hits_budget_and_applies_exif_orientation() {
     let cfg = Config::default();
     let req = CompressRequest {
         target_size: Some(target),
+        auto_format: true,
         force: true,
         ..Default::default()
     };
@@ -98,6 +99,14 @@ fn jpeg_binary_search_hits_budget_and_applies_exif_orientation() {
     let outcome = execute_image_plan(&probe, &plan, &output, false, &cancel, |_| {}).unwrap();
 
     assert!(outcome.output_bytes.as_u64() <= target.as_u64());
+    assert_eq!(
+        outcome
+            .notes
+            .iter()
+            .filter(|n| n.contains("EXIF/GPS metadata stripped"))
+            .count(),
+        1
+    );
     // Decoded pixels must now be portrait (height > width) without relying on EXIF.
     let decoded = image::open(&output).unwrap();
     let (dw, dh) = decoded.dimensions();

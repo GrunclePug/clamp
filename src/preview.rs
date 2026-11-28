@@ -134,15 +134,6 @@ pub struct WakeSender<T> {
     wake: Option<WakeFn>,
 }
 
-impl<T> Clone for WakeSender<T> {
-    fn clone(&self) -> Self {
-        Self {
-            tx: self.tx.clone(),
-            wake: self.wake.clone(),
-        }
-    }
-}
-
 impl<T> WakeSender<T> {
     /// Pair a channel sender with an optional wake callback.
     pub const fn new(tx: Sender<T>, wake: Option<WakeFn>) -> Self {

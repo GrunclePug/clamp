@@ -91,7 +91,7 @@ impl StagingOutput {
         let ext = output
             .extension()
             .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty())
+            .filter(|e| !e.is_empty() && e.len() <= 16)
             .unwrap_or("tmp");
 
         let suffix = format!(".{ext}");
@@ -152,7 +152,14 @@ impl StagingOutput {
             if overwrite && meta.file_type().is_file() {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode() & 0o777;
-                let _ = fs::set_permissions(self.path(), fs::Permissions::from_mode(mode));
+                fs::set_permissions(self.path(), fs::Permissions::from_mode(mode)).with_context(
+                    || {
+                        format!(
+                            "preserve permissions on staged output for {}",
+                            self.dest_path.display()
+                        )
+                    },
+                )?;
             }
         }
 

@@ -57,7 +57,10 @@ where
     F: FnMut(ProgressUpdate),
 {
     match plan {
-        MediaPlan::NoOpAlreadyFits { input_size, .. } => {
+        MediaPlan::NoOpAlreadyFits {
+            input_size,
+            target_size,
+        } => {
             if copy_if_already_fits {
                 validate_output_safety(&probe.path, output_path, overwrite)?;
                 validate_noop_copy_extension(&probe.path, output_path)?;
@@ -68,6 +71,13 @@ where
                 let copied = fs::copy(&probe.path, staging.path()).with_context(|| {
                     format!("copy {} to {}", probe.path.display(), output_path.display())
                 })?;
+                if copied > target_size.as_u64() {
+                    bail!(
+                        "input grew beyond target size {} during copy ({} copied); pass --force to re-encode",
+                        target_size.format_detailed(),
+                        Bytes(copied).format_detailed()
+                    );
+                }
                 staging.publish(overwrite, Some(cancel))?;
                 return Ok(EncodeOutcome {
                     output_path: output_path.to_path_buf(),

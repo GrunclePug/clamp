@@ -47,19 +47,19 @@ const JPEG_MAX_EXIF_BYTES: usize = 65_527;
 fn push_exif_note(
     notes: &mut Vec<String>,
     meta: ImageMeta<'_>,
-    preserved: bool,
+    supported: bool,
     format_label: &str,
 ) {
     let Some(exif) = meta.exif else {
         return;
     };
-    if preserved {
-        notes.push("EXIF metadata preserved (orientation normalized to upright).".to_owned());
-    } else if format_label == "JPG" && exif.len() > JPEG_MAX_EXIF_BYTES {
+    if format_label == "JPG" && exif.len() > JPEG_MAX_EXIF_BYTES {
         notes.push(
             "EXIF metadata could not be preserved in JPEG output (exceeds JPEG APP1 capacity)."
                 .to_owned(),
         );
+    } else if supported {
+        notes.push("EXIF metadata preserved (orientation normalized to upright).".to_owned());
     } else {
         notes.push(format!(
             "EXIF metadata preservation is not supported for {format_label} output."
@@ -136,11 +136,10 @@ where
             cancel,
         )?
     } else {
-        let (bytes, mut notes) = match img_plan.output_format {
+        let (bytes, notes) = match img_plan.output_format {
             ImageFormat::Jpg => {
                 let (b, mut n) = encode_jpeg_budget(&working_img, meta, target, img_plan, cancel)?;
-                let fits = meta.exif.is_some_and(|e| e.len() <= JPEG_MAX_EXIF_BYTES);
-                push_exif_note(&mut n, meta, fits, "JPG");
+                push_exif_note(&mut n, meta, true, "JPG");
                 (b, n)
             }
             ImageFormat::Png => {
@@ -162,13 +161,10 @@ where
                 (b, n)
             }
         };
-        if !img_plan.keep_metadata {
-            notes.push("EXIF/GPS metadata stripped (color profile preserved).".to_owned());
-        }
         (bytes, output_path.to_path_buf(), notes)
     };
 
-    if img_plan.auto_format && !img_plan.keep_metadata {
+    if !img_plan.keep_metadata {
         notes.push("EXIF/GPS metadata stripped (color profile preserved).".to_owned());
     }
 
@@ -880,8 +876,7 @@ fn encode_png_auto_format(
         let mut notes = vec![format!(
             "Auto-format: switched opaque PNG to progressive JPEG (q={q}) to fit at full resolution."
         )];
-        let fits = meta.exif.is_some_and(|e| e.len() <= JPEG_MAX_EXIF_BYTES);
-        push_exif_note(&mut notes, meta, fits, "JPG");
+        push_exif_note(&mut notes, meta, true, "JPG");
         return Ok((jpg_bytes, output_path.with_extension("jpg"), notes));
     }
 
@@ -924,13 +919,8 @@ fn encode_webp_budget(
     plan: &ImagePlan,
     cancel: &CancelToken,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    let Some(target_bytes) = target else {
-        let mut notes = Vec::new();
-        push_exif_note(&mut notes, meta, false, "WEBP");
-        return Ok((encode_still_via_ffmpeg(img, "libwebp", 82, "webp")?, notes));
-    };
-
-    if let Ok(lossless) = encode_lossless_webp_in_process(img, meta)
+    if let Some(target_bytes) = target
+        && let Ok(lossless) = encode_lossless_webp_in_process(img, meta)
         && lossless.len() as u64 <= target_bytes
     {
         let mut notes = vec!["Encoded as lossless WebP within budget.".to_owned()];
@@ -938,13 +928,29 @@ fn encode_webp_budget(
         return Ok((lossless, notes));
     }
 
+    let (bytes, mut notes) = encode_webp_lossy(img, target, plan, cancel)?;
+    push_exif_note(&mut notes, meta, false, "WEBP");
+    Ok((bytes, notes))
+}
+
+fn encode_webp_lossy(
+    img: &DynamicImage,
+    target: Option<u64>,
+    plan: &ImagePlan,
+    cancel: &CancelToken,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let Some(target_bytes) = target else {
+        return Ok((
+            encode_still_via_ffmpeg(img, "libwebp", 82, "webp")?,
+            Vec::new(),
+        ));
+    };
+
     let q_floor = plan.quality_floor.clamp(10, 95);
     if let Some(bytes) =
         binary_search_ffmpeg_still(img, "libwebp", "webp", target_bytes, q_floor, 95, cancel)?
     {
-        let mut notes = Vec::new();
-        push_exif_note(&mut notes, meta, false, "WEBP");
-        return Ok((bytes, notes));
+        return Ok((bytes, Vec::new()));
     }
 
     if plan.pinned_dimensions.is_none() {
@@ -964,20 +970,22 @@ fn encode_webp_budget(
                 95,
                 cancel,
             )? {
-                let mut notes = vec![format!(
-                    "Scaled WebP {w}x{h} -> {}x{} to stay above quality floor {q_floor}.",
-                    scaled.width(),
-                    scaled.height()
-                )];
-                push_exif_note(&mut notes, meta, false, "WEBP");
-                return Ok((bytes, notes));
+                return Ok((
+                    bytes,
+                    vec![format!(
+                        "Scaled WebP {w}x{h} -> {}x{} to stay above quality floor {q_floor}.",
+                        scaled.width(),
+                        scaled.height()
+                    )],
+                ));
             }
         }
     }
 
-    let mut notes = Vec::new();
-    push_exif_note(&mut notes, meta, false, "WEBP");
-    Ok((encode_still_via_ffmpeg(img, "libwebp", 20, "webp")?, notes))
+    Ok((
+        encode_still_via_ffmpeg(img, "libwebp", 20, "webp")?,
+        Vec::new(),
+    ))
 }
 
 fn encode_avif_via_ffmpeg(

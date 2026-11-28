@@ -413,6 +413,8 @@ fn rejects_incompatible_explicit_video_and_audio_containers() {
     )
     .unwrap();
     assert!(validate_output_container(&vplan, &dir.path().join("bad.wav")).is_err());
+    assert!(validate_output_container(&vplan, &dir.path().join("bad.m3u8")).is_err());
+    assert!(validate_output_container(&vplan, &dir.path().join("bad.mpd")).is_err());
     assert!(validate_output_container(&vplan, &dir.path().join("ok.mkv")).is_ok());
     assert!(validate_output_container(&vplan, &dir.path().join("ok.ts")).is_ok());
 

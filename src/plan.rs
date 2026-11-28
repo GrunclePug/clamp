@@ -449,11 +449,6 @@ fn resolve_video_container(video: VideoCodec, audio: Option<AudioCodec>) -> &'st
     }
 }
 
-const NON_VIDEO_EXTENSIONS: &[&str] = &[
-    "wav", "mp3", "m4a", "flac", "aac", "opus", "oga", "ogg", "png", "apng", "jpg", "jpeg", "webp",
-    "gif", "avif", "bmp",
-];
-
 /// Validate that an explicit output path extension is compatible with the planned media & codecs.
 pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result<(), PlanError> {
     let Some(ext) = output_path
@@ -465,6 +460,7 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
     };
     match plan {
         MediaPlan::Video(p) => match ext.as_str() {
+            "mp4" | "m4v" | "mkv" | "ts" | "m2ts" | "avi" | "flv" => {}
             "mov" => {
                 if !matches!(p.codec, VideoCodec::H264 | VideoCodec::Hevc) {
                     return Err(PlanError::IncompatibleContainer {
@@ -497,13 +493,12 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
                     });
                 }
             }
-            other if NON_VIDEO_EXTENSIONS.contains(&other) => {
+            _ => {
                 return Err(PlanError::IncompatibleContainer {
                     detail: format!("{} video", p.codec.label()),
                     container: ext,
                 });
             }
-            _ => {}
         },
         MediaPlan::Audio(p) => {
             let compatible = match p.codec {
@@ -525,9 +520,31 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
             }
         }
         MediaPlan::StreamCopy(p) => {
+            if matches!(ext.as_str(), "m3u8" | "mpd") {
+                return Err(PlanError::IncompatibleContainer {
+                    detail: "multi-file playlist/manifest".to_owned(),
+                    container: ext,
+                });
+            }
             if p.video_stream_index.is_some()
-                && ext != "ogg"
-                && NON_VIDEO_EXTENSIONS.contains(&ext.as_str())
+                && matches!(
+                    ext.as_str(),
+                    "wav"
+                        | "mp3"
+                        | "m4a"
+                        | "flac"
+                        | "aac"
+                        | "opus"
+                        | "oga"
+                        | "png"
+                        | "apng"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "gif"
+                        | "avif"
+                        | "bmp"
+                )
             {
                 return Err(PlanError::IncompatibleContainer {
                     detail: "video stream copy".to_owned(),
