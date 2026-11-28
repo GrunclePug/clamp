@@ -48,6 +48,8 @@ pub struct MediaWorkspace {
     pub target_size_text: String,
     /// Output path text input.
     pub output_path_text: String,
+    /// True once the user has manually edited or picked the output path.
+    pub output_path_custom: bool,
     /// Allow overwriting existing destination file.
     pub overwrite_output: bool,
     /// Re-encode even if input already fits.
@@ -106,6 +108,7 @@ impl MediaWorkspace {
             pending_scrub: None,
             target_size_text: "20MB".to_owned(),
             output_path_text: String::new(),
+            output_path_custom: false,
             overwrite_output: false,
             force_encode: false,
             lossless_copy: false,
@@ -144,14 +147,10 @@ impl MediaWorkspace {
             self.timeline = TimelineState::default();
         }
         self.probe = Some(probe);
+        self.output_path_custom = false;
+        self.output_path_text.clear();
         self.plan_dirty = true;
         self.recompute_plan(cfg);
-        if let (Some(probe), Some(Ok(plan))) = (&self.probe, &self.live_plan) {
-            self.output_path_text = plan
-                .default_output_path(&probe.path)
-                .to_string_lossy()
-                .into_owned();
-        }
     }
 
     /// Build a [`CompressRequest`] from the current UI fields.
@@ -257,14 +256,15 @@ impl MediaWorkspace {
             None
         };
         let res = plan_media(probe, &req, cfg, hw, snapped).map_err(|e| e.to_string());
-        // Keep output extension synced when default output is untouched.
+        // Always derive automatic output path from the active plan unless the user pinned one.
         if let Ok(plan) = &res
-            && self.output_path_text.trim().is_empty()
+            && (!self.output_path_custom || self.output_path_text.trim().is_empty())
         {
             self.output_path_text = plan
                 .default_output_path(&probe.path)
                 .to_string_lossy()
                 .into_owned();
+            self.output_path_custom = false;
         }
         self.live_plan = Some(res);
     }
@@ -757,10 +757,15 @@ impl MediaWorkspace {
                 .color(Color32::from_rgb(130, 146, 170)),
         );
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.output_path_text)
-                    .desired_width((ui.available_width() - 68.0).max(120.0)),
-            );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.output_path_text)
+                        .desired_width((ui.available_width() - 68.0).max(120.0)),
+                )
+                .changed()
+            {
+                self.output_path_custom = !self.output_path_text.trim().is_empty();
+            }
             if ui.button("Save...").clicked() {
                 actions.browse_output = true;
             }

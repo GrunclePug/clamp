@@ -33,6 +33,8 @@ pub enum MediaKind {
 /// Probed metadata for a video stream.
 #[derive(Debug, Clone, Serialize)]
 pub struct VideoStreamInfo {
+    /// FFmpeg container stream index (`0:<index>`).
+    pub index: usize,
     /// Decoder / codec name reported by ffprobe (e.g. `h264`, `hevc`, `vp9`).
     pub codec_name: String,
     /// Coded pixel dimensions before rotation.
@@ -81,6 +83,8 @@ impl VideoStreamInfo {
 /// Probed metadata for an audio stream.
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioStreamInfo {
+    /// FFmpeg container stream index (`0:<index>`).
+    pub index: usize,
     /// Audio codec name (e.g. `aac`, `opus`, `mp3`, `pcm_s16le`).
     pub codec_name: String,
     /// Sample rate in Hz.
@@ -351,6 +355,7 @@ struct FfprobeFormat {
 
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
+    index: Option<usize>,
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
@@ -426,7 +431,8 @@ fn probe_with_ffprobe(path: &Path, file_size_bytes: u64) -> Result<ProbeResult> 
     let mut video: Option<VideoStreamInfo> = None;
     let mut audio: Option<AudioStreamInfo> = None;
 
-    for stream in &parsed.streams {
+    for (pos, stream) in parsed.streams.iter().enumerate() {
+        let stream_index = stream.index.unwrap_or(pos);
         let ctype = stream.codec_type.as_deref().unwrap_or("");
         if ctype == "video" && video.is_none() {
             if stream.disposition.as_ref().and_then(|d| d.attached_pic) == Some(1) {
@@ -470,6 +476,7 @@ fn probe_with_ffprobe(path: &Path, file_size_bytes: u64) -> Result<ProbeResult> 
             ) || matches!(stream.color_primaries.as_deref(), Some("bt2020"));
 
             video = Some(VideoStreamInfo {
+                index: stream_index,
                 codec_name: stream
                     .codec_name
                     .clone()
@@ -498,6 +505,7 @@ fn probe_with_ffprobe(path: &Path, file_size_bytes: u64) -> Result<ProbeResult> 
             });
         } else if ctype == "audio" && audio.is_none() {
             audio = Some(AudioStreamInfo {
+                index: stream_index,
                 codec_name: stream
                     .codec_name
                     .clone()
@@ -625,14 +633,17 @@ pub fn compute_effective_fps(
     (chosen.clamp(1.0, 240.0), is_vfr)
 }
 
-/// Probe keyframe presentation timestamps (in seconds) for the primary video stream.
-pub fn probe_keyframes(path: &Path) -> Result<Vec<f64>> {
+/// Probe keyframe presentation timestamps (in seconds) for the specified video stream index (or `v:0`).
+pub fn probe_keyframes(path: &Path, video_stream_index: Option<usize>) -> Result<Vec<f64>> {
+    let stream_spec = video_stream_index
+        .map(|idx| idx.to_string())
+        .unwrap_or_else(|| "v:0".to_owned());
     let output = Command::new("ffprobe")
         .args([
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            &stream_spec,
             "-skip_frame",
             "nokey",
             "-show_entries",

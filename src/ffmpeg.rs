@@ -117,13 +117,19 @@ pub fn sibling_temp_path(output: &Path) -> Result<PathBuf> {
     Ok(parent.join(format!(".clamp-tmp-{pid}-{seq}.{ext}")))
 }
 
-/// Verify that `output` does not alias `input` (even via symlinks) and won't overwrite without `--overwrite`.
+/// Verify that `output` does not alias `input` (even via symlinks), is not a symlink itself,
+/// and won't overwrite without `--overwrite`.
 pub fn validate_output_safety(input: &Path, output: &Path, overwrite: bool) -> Result<()> {
     let canon_in = fs::canonicalize(input)
         .with_context(|| format!("resolve input path {}", input.display()))?;
 
-    let output_exists = output.exists();
-    if output_exists {
+    if let Ok(meta) = fs::symlink_metadata(output) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to write through symlink output {}",
+                output.display()
+            );
+        }
         let canon_out = fs::canonicalize(output)
             .with_context(|| format!("resolve output path {}", output.display()))?;
         if canon_in == canon_out {
@@ -151,17 +157,70 @@ pub fn validate_output_safety(input: &Path, output: &Path, overwrite: bool) -> R
     Ok(())
 }
 
-/// Atomically publish `temp_path` to `final_path`.
-pub fn publish_temp_file(temp_guard: &mut TempFileGuard, final_path: &Path) -> Result<()> {
-    fs::rename(temp_guard.path(), final_path).with_context(|| {
-        format!(
-            "rename {} -> {}",
-            temp_guard.path().display(),
+/// Atomically publish `temp_guard` to `final_path`, enforcing no-clobber when `overwrite == false`.
+pub fn publish_temp_file(
+    temp_guard: &mut TempFileGuard,
+    final_path: &Path,
+    overwrite: bool,
+) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(final_path)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to overwrite symlink destination {}",
             final_path.display()
-        )
-    })?;
-    temp_guard.disarm();
-    Ok(())
+        );
+    }
+    if overwrite {
+        fs::rename(temp_guard.path(), final_path).with_context(|| {
+            format!(
+                "rename {} -> {}",
+                temp_guard.path().display(),
+                final_path.display()
+            )
+        })?;
+        temp_guard.disarm();
+        return Ok(());
+    }
+
+    // Atomic no-clobber publish via hard_link + remove temp (both live in the same directory).
+    match fs::hard_link(temp_guard.path(), final_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(temp_guard.path());
+            temp_guard.disarm();
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!(
+                "output {} already exists (pass --overwrite to replace it)",
+                final_path.display()
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            if fs::symlink_metadata(final_path).is_ok() {
+                bail!(
+                    "output {} already exists (pass --overwrite to replace it)",
+                    final_path.display()
+                );
+            }
+            fs::rename(temp_guard.path(), final_path).with_context(|| {
+                format!(
+                    "rename {} -> {}",
+                    temp_guard.path().display(),
+                    final_path.display()
+                )
+            })?;
+            temp_guard.disarm();
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "publish {} -> {}",
+                temp_guard.path().display(),
+                final_path.display()
+            )
+        }),
+    }
 }
 
 /// Run `ffmpeg` with `-progress pipe:1`, streaming progress callbacks and respecting `cancel`.
@@ -337,5 +396,35 @@ mod tests {
         let tmp = sibling_temp_path(&dst).unwrap();
         assert_eq!(tmp.parent(), Some(dir.path()));
         assert_eq!(tmp.extension().and_then(|e| e.to_str()), Some("mp4"));
+    }
+
+    #[test]
+    fn publish_temp_file_no_clobber_and_rejects_symlink_destination() {
+        let dir = TempDir::new().unwrap();
+        let dst = dir.path().join("out.bin");
+        fs::write(&dst, b"existing").unwrap();
+
+        let tmp = sibling_temp_path(&dst).unwrap();
+        fs::write(&tmp, b"replacement").unwrap();
+        let mut guard = TempFileGuard::new(tmp);
+        let err = publish_temp_file(&mut guard, &dst, false).unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(fs::read(&dst).unwrap(), b"existing");
+        drop(guard);
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("victim.bin");
+            fs::write(&target, b"keep-me").unwrap();
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let tmp2 = sibling_temp_path(&link).unwrap();
+            fs::write(&tmp2, b"pwned").unwrap();
+            let mut guard2 = TempFileGuard::new(tmp2);
+            let err2 = publish_temp_file(&mut guard2, &link, true).unwrap_err();
+            assert!(err2.to_string().contains("symlink"));
+            assert_eq!(fs::read(&target).unwrap(), b"keep-me");
+        }
     }
 }

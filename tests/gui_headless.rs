@@ -7,14 +7,15 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use image::{DynamicImage, ImageFormat as ImgFmt, Rgba, RgbaImage};
 use tempfile::TempDir;
 
 use clamp::archive::pack_archive;
-use clamp::config::{ArchiveFormat, Config};
+use clamp::config::{ArchiveFormat, Config, ImageFormat};
 use clamp::gui::gpu::{HeadlessEguiRenderer, write_rgba8_png};
 use clamp::gui::{ClampApp, WorkspaceMode};
 
@@ -162,6 +163,62 @@ fn headless_lavapipe_renders_all_workspace_modes_and_preview_timeline() {
     assert_ne!(c1, c2, "empty and media renders must differ");
     assert_ne!(c2, c3, "media and pack renders must differ");
     assert_ne!(c3, c4, "pack and extract renders must differ");
+
+    app.shutdown();
+}
+
+#[test]
+fn gui_auto_output_path_tracks_format_and_wake_callback_fires() {
+    let dir = TempDir::new().unwrap();
+    let jpg_path = dir.path().join("photo.jpg");
+    let mut img = RgbaImage::new(64, 64);
+    for p in img.pixels_mut() {
+        *p = Rgba([120, 180, 220, 255]);
+    }
+    DynamicImage::ImageRgba8(img)
+        .to_rgb8()
+        .save_with_format(&jpg_path, ImgFmt::Jpeg)
+        .unwrap();
+
+    let cfg = Config::default();
+    let mut app = ClampApp::new(cfg.clone(), true);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    app.set_wake_callback(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    app.open_path(jpg_path);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && wakes.load(Ordering::Relaxed) == 0 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        wakes.load(Ordering::Relaxed) > 0,
+        "background still-image preview load must fire the wake callback"
+    );
+    assert!(
+        app.media.output_path_text.ends_with(".jpg"),
+        "initial auto output path should end with .jpg, got {}",
+        app.media.output_path_text
+    );
+
+    // Changing format updates the auto-derived output path extension.
+    app.media.image_format = Some(ImageFormat::Webp);
+    app.media.recompute_plan(&cfg);
+    assert!(
+        app.media.output_path_text.ends_with(".webp"),
+        "switching image format should update auto output path to .webp, got {}",
+        app.media.output_path_text
+    );
+
+    // Pinning a custom path keeps it untouched across further format changes.
+    let custom = dir.path().join("custom_name.webp");
+    app.media.output_path_text = custom.to_string_lossy().into_owned();
+    app.media.output_path_custom = true;
+    app.media.image_format = Some(ImageFormat::Png);
+    app.media.recompute_plan(&cfg);
+    assert_eq!(app.media.output_path_text, custom.to_string_lossy());
 
     app.shutdown();
 }

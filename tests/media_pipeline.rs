@@ -8,9 +8,9 @@ use std::sync::atomic::AtomicBool;
 
 use tempfile::TempDir;
 
-use clamp::config::Config;
+use clamp::config::{AudioCodec, Config, VideoCodec};
 use clamp::encode::execute_av_plan;
-use clamp::plan::{CompressRequest, MediaPlan, plan_media};
+use clamp::plan::{CompressRequest, MediaPlan, plan_media, validate_output_container};
 use clamp::probe::{MediaKind, nearest_keyframe_before, probe_keyframes, probe_path};
 use clamp::units::{Bytes, Seconds};
 
@@ -97,7 +97,7 @@ fn video_two_pass_strictly_under_target_size() {
 
     let cancel = Arc::new(AtomicBool::new(false));
     let mut saw_progress = false;
-    let outcome = execute_av_plan(&probe, &plan, &output, false, &cancel, |_| {
+    let outcome = execute_av_plan(&probe, &plan, &output, false, false, &cancel, |_| {
         saw_progress = true;
     })
     .unwrap();
@@ -134,7 +134,7 @@ fn video_lossless_copy_trim_and_keyframe_probe() {
     gen_synthetic_video(&input, 6, 60); // keyframes every 2s
 
     let probe = probe_path(&input).unwrap();
-    let kfs = probe_keyframes(&input).unwrap();
+    let kfs = probe_keyframes(&input, probe.video.as_ref().map(|v| v.index)).unwrap();
     assert!(kfs.len() >= 2, "expected multiple keyframes, got {kfs:?}");
     let snapped = nearest_keyframe_before(&kfs, 2.5).map(Seconds);
 
@@ -149,7 +149,7 @@ fn video_lossless_copy_trim_and_keyframe_probe() {
     assert!(matches!(plan, MediaPlan::StreamCopy(_)));
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let outcome = execute_av_plan(&probe, &plan, &output, false, &cancel, |_| {}).unwrap();
+    let outcome = execute_av_plan(&probe, &plan, &output, false, false, &cancel, |_| {}).unwrap();
     assert!(outcome.output_bytes.as_u64() > 0);
     let out_probe = probe_path(&output).unwrap();
     assert!(out_probe.duration_secs.unwrap() < 4.5);
@@ -175,7 +175,7 @@ fn audio_compress_strictly_under_target_size() {
     assert!(matches!(plan, MediaPlan::Audio(_)));
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let outcome = execute_av_plan(&probe, &plan, &output, false, &cancel, |_| {}).unwrap();
+    let outcome = execute_av_plan(&probe, &plan, &output, false, false, &cancel, |_| {}).unwrap();
     assert!(
         outcome.output_bytes.as_u64() <= target.as_u64(),
         "audio output {} exceeded target {}",
@@ -198,6 +198,170 @@ fn refuses_to_overwrite_source_file() {
     };
     let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let err = execute_av_plan(&probe, &plan, &input, true, &cancel, |_| {}).unwrap_err();
+    let err = execute_av_plan(&probe, &plan, &input, true, false, &cancel, |_| {}).unwrap_err();
     assert!(err.to_string().contains("refusing to overwrite source"));
+}
+
+#[test]
+fn vp9_with_aac_defaults_to_mp4_and_rejects_webm() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("src.mp4");
+    gen_synthetic_video(&input, 2, 30);
+
+    let probe = probe_path(&input).unwrap();
+    let cfg = Config::default();
+    let req = CompressRequest {
+        target_size: Some(Bytes::parse("150KB").unwrap()),
+        video_codec: Some(VideoCodec::Vp9),
+        audio_codec: Some(AudioCodec::Aac),
+        force: true,
+        ..Default::default()
+    };
+    let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
+    let MediaPlan::Video(vp) = &plan else {
+        panic!("expected video plan");
+    };
+    assert_eq!(vp.container_ext, "mp4");
+    assert!(validate_output_container(&plan, &dir.path().join("out.mp4")).is_ok());
+    let err = validate_output_container(&plan, &dir.path().join("out.webm")).unwrap_err();
+    assert!(err.to_string().contains("webm"));
+}
+
+#[test]
+fn multi_stream_maps_selected_video_and_audio_tracks() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("multi.mp4");
+    let output = dir.path().join("mapped.mp4");
+    // Stream 0: 320x240 video, Stream 1: 640x360 video (higher res, which ffmpeg default selection would pick!),
+    // Stream 2: 440Hz mono audio, Stream 3: 880Hz stereo audio.
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=2",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:v:0",
+            "-map",
+            "2:a:0",
+            "-map",
+            "3:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+        ])
+        .arg(&input)
+        .status()
+        .expect("spawn ffmpeg for multi-stream video");
+    assert!(status.success());
+
+    let probe = probe_path(&input).unwrap();
+    let vinfo = probe.video.as_ref().unwrap();
+    assert_eq!((vinfo.display_width, vinfo.display_height), (320, 240));
+    assert_eq!(vinfo.index, 0);
+
+    let cfg = Config::default();
+    let req = CompressRequest {
+        force: true,
+        ..Default::default()
+    };
+    let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
+    let MediaPlan::Video(vp) = &plan else {
+        panic!("expected video plan");
+    };
+    assert_eq!(vp.video_stream_index, 0);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    execute_av_plan(&probe, &plan, &output, false, false, &cancel, |_| {}).unwrap();
+    let out_probe = probe_path(&output).unwrap();
+    let out_v = out_probe.video.as_ref().unwrap();
+    assert_eq!(
+        (out_v.display_width, out_v.display_height),
+        (320, 240),
+        "explicit stream map must encode the selected 320x240 stream, not ffmpeg's higher-res default"
+    );
+}
+
+#[test]
+fn sub_100ms_trim_preserves_requested_duration() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("short.mp4");
+    gen_synthetic_video(&input, 2, 30);
+
+    let probe = probe_path(&input).unwrap();
+    let cfg = Config::default();
+    let req = CompressRequest {
+        start: Some(Seconds(1.0)),
+        end: Some(Seconds(1.05)),
+        force: true,
+        ..Default::default()
+    };
+    let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
+    let MediaPlan::Video(vp) = plan else {
+        panic!("expected video plan");
+    };
+    assert!(
+        (vp.duration.as_f64() - 0.05).abs() < 1e-6,
+        "expected exact 0.05s duration, got {}",
+        vp.duration.as_f64()
+    );
+}
+
+#[test]
+fn already_fits_copies_to_explicit_output_safely() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("small.wav");
+    let explicit_out = dir.path().join("copied.wav");
+    gen_synthetic_audio(&input, 1);
+
+    let probe = probe_path(&input).unwrap();
+    let cfg = Config::default();
+    let req = CompressRequest {
+        target_size: Some(Bytes::parse("5MB").unwrap()),
+        ..Default::default()
+    };
+    let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
+    assert!(matches!(plan, MediaPlan::NoOpAlreadyFits { .. }));
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let outcome =
+        execute_av_plan(&probe, &plan, &explicit_out, false, true, &cancel, |_| {}).unwrap();
+    assert!(outcome.skipped_already_fits);
+    assert_eq!(outcome.output_path, explicit_out);
+    assert_eq!(fs::read(&explicit_out).unwrap(), fs::read(&input).unwrap());
+
+    // Without overwrite, repeating copy to existing explicit destination fails safely.
+    let err =
+        execute_av_plan(&probe, &plan, &explicit_out, false, true, &cancel, |_| {}).unwrap_err();
+    assert!(err.to_string().contains("already exists"));
+
+    // Mismatched extension refuses raw copy.
+    let bad_ext = dir.path().join("wrong.mp3");
+    let err2 = execute_av_plan(&probe, &plan, &bad_ext, false, true, &cancel, |_| {}).unwrap_err();
+    assert!(err2.to_string().contains("cannot copy unchanged"));
 }

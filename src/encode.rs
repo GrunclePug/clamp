@@ -11,7 +11,10 @@ use crate::ffmpeg::{
     CancelToken, ProgressUpdate, TempFileGuard, publish_temp_file, run_ffmpeg_with_progress,
     sibling_temp_path, validate_output_safety,
 };
-use crate::plan::{AudioPlan, MediaPlan, StreamCopyPlan, VideoPlan, compute_retry_video_bitrate};
+use crate::plan::{
+    AudioPlan, MediaPlan, StreamCopyPlan, VideoPlan, compute_retry_video_bitrate,
+    validate_output_container,
+};
 use crate::probe::ProbeResult;
 use crate::units::{BitsPerSec, Bytes};
 
@@ -37,39 +40,87 @@ pub struct EncodeOutcome {
     pub notes: Vec<String>,
 }
 
-/// Execute a video, audio, or stream-copy plan.
+/// Execute a video, audio, stream-copy, or already-fits plan.
+///
+/// When `copy_if_already_fits` is `true` (e.g. an explicit `-o` destination was requested),
+/// an already-fitting input is copied atomically to `output_path` instead of leaving it unwritten.
 pub fn execute_av_plan<F>(
     probe: &ProbeResult,
     plan: &MediaPlan,
     output_path: &Path,
     overwrite: bool,
+    copy_if_already_fits: bool,
     cancel: &CancelToken,
     mut on_progress: F,
 ) -> Result<EncodeOutcome>
 where
     F: FnMut(ProgressUpdate),
 {
+    validate_output_container(plan, output_path)?;
     match plan {
-        MediaPlan::NoOpAlreadyFits { input_size, .. } => Ok(EncodeOutcome {
-            output_path: probe.path.clone(),
-            input_bytes: *input_size,
-            output_bytes: *input_size,
-            skipped_already_fits: true,
-            retries: 0,
-            fell_back_to_software: false,
-            notes: vec!["Input already fits under target size; skipped encoding.".to_owned()],
-        }),
+        MediaPlan::NoOpAlreadyFits { input_size, .. } => {
+            if copy_if_already_fits {
+                let norm_ext = |p: &Path| {
+                    p.extension().and_then(|e| e.to_str()).map(|s| {
+                        match s.to_ascii_lowercase().as_str() {
+                            "jpeg" => "jpg".to_owned(),
+                            other => other.to_owned(),
+                        }
+                    })
+                };
+                if let (Some(src_ext), Some(dst_ext)) =
+                    (norm_ext(&probe.path), norm_ext(output_path))
+                    && src_ext != dst_ext
+                {
+                    bail!(
+                        "cannot copy unchanged .{src_ext} input to .{dst_ext} output (pass --force or --format/--codec to transcode)"
+                    );
+                }
+                validate_output_safety(&probe.path, output_path, overwrite)?;
+                let tmp = sibling_temp_path(output_path)?;
+                let mut guard = TempFileGuard::new(tmp);
+                fs::copy(&probe.path, guard.path()).with_context(|| {
+                    format!(
+                        "copy {} -> {}",
+                        probe.path.display(),
+                        guard.path().display()
+                    )
+                })?;
+                publish_temp_file(&mut guard, output_path, overwrite)?;
+                return Ok(EncodeOutcome {
+                    output_path: output_path.to_path_buf(),
+                    input_bytes: *input_size,
+                    output_bytes: *input_size,
+                    skipped_already_fits: true,
+                    retries: 0,
+                    fell_back_to_software: false,
+                    notes: vec![
+                        "Input already fits under target size; copied unchanged to requested output."
+                            .to_owned(),
+                    ],
+                });
+            }
+            Ok(EncodeOutcome {
+                output_path: probe.path.clone(),
+                input_bytes: *input_size,
+                output_bytes: *input_size,
+                skipped_already_fits: true,
+                retries: 0,
+                fell_back_to_software: false,
+                notes: vec!["Input already fits under target size; skipped encoding.".to_owned()],
+            })
+        }
         MediaPlan::StreamCopy(p) => {
             validate_output_safety(&probe.path, output_path, overwrite)?;
-            execute_stream_copy(probe, p, output_path, cancel, &mut on_progress)
+            execute_stream_copy(probe, p, output_path, overwrite, cancel, &mut on_progress)
         }
         MediaPlan::Video(p) => {
             validate_output_safety(&probe.path, output_path, overwrite)?;
-            execute_video(probe, p, output_path, cancel, &mut on_progress)
+            execute_video(probe, p, output_path, overwrite, cancel, &mut on_progress)
         }
         MediaPlan::Audio(p) => {
             validate_output_safety(&probe.path, output_path, overwrite)?;
-            execute_audio(probe, p, output_path, cancel, &mut on_progress)
+            execute_audio(probe, p, output_path, overwrite, cancel, &mut on_progress)
         }
         MediaPlan::Image(_) => {
             bail!("image plans must be executed via clamp::image::execute_image_plan")
@@ -81,6 +132,7 @@ fn execute_stream_copy<F>(
     probe: &ProbeResult,
     plan: &StreamCopyPlan,
     output_path: &Path,
+    overwrite: bool,
     cancel: &CancelToken,
     on_progress: &mut F,
 ) -> Result<EncodeOutcome>
@@ -97,11 +149,19 @@ where
         probe.path.to_string_lossy().into_owned(),
         "-t".to_owned(),
         format!("{:.6}", plan.duration.as_f64()),
+    ];
+    if let Some(vi) = plan.video_stream_index {
+        args.extend(["-map".to_owned(), format!("0:{vi}")]);
+    }
+    if let Some(ai) = plan.audio_stream_index {
+        args.extend(["-map".to_owned(), format!("0:{ai}")]);
+    }
+    args.extend([
         "-c".to_owned(),
         "copy".to_owned(),
         "-avoid_negative_ts".to_owned(),
         "make_zero".to_owned(),
-    ];
+    ]);
     if matches!(plan.container_ext.as_str(), "mp4" | "m4a" | "mov") {
         args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
     }
@@ -122,7 +182,7 @@ where
         );
     }
 
-    publish_temp_file(&mut guard, output_path)?;
+    publish_temp_file(&mut guard, output_path, overwrite)?;
     Ok(EncodeOutcome {
         output_path: output_path.to_path_buf(),
         input_bytes: probe.file_size(),
@@ -138,6 +198,7 @@ fn execute_video<F>(
     probe: &ProbeResult,
     plan: &VideoPlan,
     output_path: &Path,
+    overwrite: bool,
     cancel: &CancelToken,
     on_progress: &mut F,
 ) -> Result<EncodeOutcome>
@@ -196,7 +257,7 @@ where
         smallest_seen = Some(smallest_seen.map_or(actual, |s| s.min(actual)));
 
         let Some(target) = cur_plan.target_size else {
-            publish_temp_file(&mut guard, output_path)?;
+            publish_temp_file(&mut guard, output_path, overwrite)?;
             return Ok(EncodeOutcome {
                 output_path: output_path.to_path_buf(),
                 input_bytes: probe.file_size(),
@@ -209,7 +270,7 @@ where
         };
 
         if actual <= target.as_u64() {
-            publish_temp_file(&mut guard, output_path)?;
+            publish_temp_file(&mut guard, output_path, overwrite)?;
             let mut notes = Vec::new();
             if fell_back_to_software {
                 notes.push(
@@ -314,6 +375,8 @@ fn push_common_video_input_args(args: &mut Vec<String>, probe: &ProbeResult, pla
         probe.path.to_string_lossy().into_owned(),
         "-t".to_owned(),
         format!("{:.6}", plan.duration.as_f64()),
+        "-map".to_owned(),
+        format!("0:{}", plan.video_stream_index),
         "-vf".to_owned(),
         build_video_filter_chain(plan),
     ]);
@@ -472,8 +535,10 @@ fn build_video_single_pass_args(
 }
 
 fn push_video_audio_and_mux_args(args: &mut Vec<String>, plan: &VideoPlan, out_path: &Path) {
-    if let Some(a) = &plan.audio {
+    if let (Some(a), Some(ai)) = (&plan.audio, plan.audio_stream_index) {
         args.extend([
+            "-map".to_owned(),
+            format!("0:{ai}"),
             "-c:a".to_owned(),
             a.codec.encoder().to_owned(),
             "-b:a".to_owned(),
@@ -490,7 +555,12 @@ fn push_video_audio_and_mux_args(args: &mut Vec<String>, plan: &VideoPlan, out_p
     if plan.strip_metadata {
         args.extend(["-map_metadata".to_owned(), "-1".to_owned()]);
     }
-    if plan.container_ext == "mp4" {
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| plan.container_ext.clone());
+    if ext == "mp4" {
         args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
     }
     args.push(out_path.to_string_lossy().into_owned());
@@ -500,6 +570,7 @@ fn execute_audio<F>(
     probe: &ProbeResult,
     plan: &AudioPlan,
     output_path: &Path,
+    overwrite: bool,
     cancel: &CancelToken,
     on_progress: &mut F,
 ) -> Result<EncodeOutcome>
@@ -521,6 +592,8 @@ where
             probe.path.to_string_lossy().into_owned(),
             "-t".to_owned(),
             format!("{:.6}", plan.duration.as_f64()),
+            "-map".to_owned(),
+            format!("0:{}", plan.audio_stream_index),
             "-vn".to_owned(),
             "-c:a".to_owned(),
             plan.codec.encoder().to_owned(),
@@ -569,7 +642,7 @@ where
             );
         }
 
-        publish_temp_file(&mut guard, output_path)?;
+        publish_temp_file(&mut guard, output_path, overwrite)?;
         return Ok(EncodeOutcome {
             output_path: output_path.to_path_buf(),
             input_bytes: probe.file_size(),

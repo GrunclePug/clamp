@@ -144,7 +144,13 @@ impl WindowHost {
     }
 }
 
-impl ApplicationHandler for WindowHost {
+impl ApplicationHandler<()> for WindowHost {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        if let Some(gfx) = &self.gfx {
+            gfx.window.request_redraw();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gfx.is_some() {
             return;
@@ -334,12 +340,19 @@ pub fn run_gui(cfg: Config, initial_path: Option<PathBuf>) -> Result<()> {
     let force_fallback = std::env::var("CLAMP_FORCE_FALLBACK")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let event_loop = EventLoop::<()>::with_user_event()
+        .build()
+        .context("create winit event loop")?;
+    let proxy = event_loop.create_proxy();
+
     let mut app = ClampApp::new(cfg, false);
+    app.set_wake_callback(Arc::new(move || {
+        let _ = proxy.send_event(());
+    }));
     if let Some(path) = initial_path {
         app.open_path(path);
     }
 
-    let event_loop = EventLoop::new().context("create winit event loop")?;
     let mut host = WindowHost {
         app,
         gfx: None,

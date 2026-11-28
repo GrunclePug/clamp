@@ -125,13 +125,25 @@ impl PcmRingBuffer {
     }
 }
 
+/// Optional wake callback invoked by background preview threads when new events arrive.
+pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+fn notify_wake(wake: &Option<WakeFn>) {
+    if let Some(w) = wake {
+        w();
+    }
+}
+
 /// Shared atomics updated from the real-time `cpal` callback for A/V sync.
 pub struct AudioClockState {
     origin: Instant,
     sample_rate: u32,
     channels: u32,
     start_pos_bits: AtomicU64,
-    frames_submitted: AtomicU64,
+    /// Media frames already consumed BEFORE the start of the most recent callback buffer.
+    anchor_frames: AtomicU64,
+    /// Cumulative non-underrun media frames consumed across all callbacks in this epoch.
+    consumed_frames: AtomicU64,
     latency_us: AtomicU64,
     last_callback_ns: AtomicU64,
     active_epoch: AtomicU64,
@@ -146,7 +158,8 @@ impl AudioClockState {
             sample_rate: sample_rate.max(8_000),
             channels: channels.max(1),
             start_pos_bits: AtomicU64::new(0.0_f64.to_bits()),
-            frames_submitted: AtomicU64::new(0),
+            anchor_frames: AtomicU64::new(0),
+            consumed_frames: AtomicU64::new(0),
             latency_us: AtomicU64::new(0),
             last_callback_ns: AtomicU64::new(0),
             active_epoch: AtomicU64::new(0),
@@ -159,7 +172,8 @@ impl AudioClockState {
         self.active_epoch.store(epoch, Ordering::Release);
         self.start_pos_bits
             .store(start_pos_secs.to_bits(), Ordering::Release);
-        self.frames_submitted.store(0, Ordering::Release);
+        self.anchor_frames.store(0, Ordering::Release);
+        self.consumed_frames.store(0, Ordering::Release);
         self.last_callback_ns
             .store(self.origin.elapsed().as_nanos() as u64, Ordering::Release);
         self.alive.store(true, Ordering::Release);
@@ -170,12 +184,17 @@ impl AudioClockState {
         self.alive.store(false, Ordering::Release);
     }
 
-    /// Record frames handed to the output device from the `cpal` callback.
-    pub fn record_callback(&self, epoch: u64, frames: u64, latency: Duration) {
-        if self.active_epoch.load(Ordering::Acquire) != epoch {
+    /// Record consumed (non-underrun) PCM frames for a callback whose first sample plays after `latency`.
+    pub fn record_callback(&self, epoch: u64, consumed_frames: u64, latency: Duration) {
+        if consumed_frames == 0 || self.active_epoch.load(Ordering::Acquire) != epoch {
             return;
         }
-        self.frames_submitted.fetch_add(frames, Ordering::AcqRel);
+        // Anchor to the media position of the FIRST sample in this buffer (before adding consumed_frames),
+        // because `info.timestamp().playback` is the predicted output time for sample 0 of this buffer.
+        let prev_total = self
+            .consumed_frames
+            .fetch_add(consumed_frames, Ordering::AcqRel);
+        self.anchor_frames.store(prev_total, Ordering::Release);
         let lat_us = latency.as_micros().min(500_000) as u64;
         self.latency_us.store(lat_us, Ordering::Relaxed);
         self.last_callback_ns
@@ -195,12 +214,12 @@ impl AudioClockState {
             return None;
         }
         let start = f64::from_bits(self.start_pos_bits.load(Ordering::Acquire));
-        let frames = self.frames_submitted.load(Ordering::Acquire);
-        let played = frames as f64 / f64::from(self.sample_rate);
+        let anchor_frames = self.anchor_frames.load(Ordering::Acquire);
+        let anchor_media = anchor_frames as f64 / f64::from(self.sample_rate);
         let latency = self.latency_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         // Clamp interpolation to 85 ms so we advance smoothly between callbacks without runaway.
         let interp = since_cb_secs.min(0.085);
-        Some((start + (played - latency).max(0.0) + interp).max(start))
+        Some((start + (anchor_media - latency).max(0.0) + interp).max(start))
     }
 
     /// Device sample rate in Hz.
@@ -365,6 +384,7 @@ struct ActivePlayback {
 pub struct PreviewEngine {
     tx: Sender<PreviewEvent>,
     rx: Receiver<PreviewEvent>,
+    wake: Option<WakeFn>,
     file_gen: Arc<AtomicU64>,
     scrub_gen: Arc<AtomicU64>,
     audio_device: Option<ActiveAudioDevice>,
@@ -385,10 +405,10 @@ pub struct PlaybackRequest {
     pub trim_start: f64,
     /// Trim end boundary in seconds.
     pub trim_end: f64,
-    /// True if source has a video stream.
-    pub has_video: bool,
-    /// True if source has an audio stream.
-    pub has_audio: bool,
+    /// Selected video stream index (`0:<idx>`), if present.
+    pub video_stream_index: Option<usize>,
+    /// Selected audio stream index (`0:<idx>`), if present.
+    pub audio_stream_index: Option<usize>,
     /// Display dimensions `(width, height)` of the video stream.
     pub src_dims: (u32, u32),
     /// Source effective FPS.
@@ -408,10 +428,10 @@ pub struct TimelineExtractRequest {
     pub path: PathBuf,
     /// Media duration in seconds.
     pub duration_secs: f64,
-    /// True if file has a video stream.
-    pub has_video: bool,
-    /// True if file has an audio stream.
-    pub has_audio: bool,
+    /// Selected video stream index (`0:<idx>`), if present.
+    pub video_stream_index: Option<usize>,
+    /// Selected audio stream index (`0:<idx>`), if present.
+    pub audio_stream_index: Option<usize>,
     /// Number of filmstrip thumbnails to extract.
     pub filmstrip_frames: usize,
     /// Number of waveform peak buckets to compute.
@@ -425,6 +445,7 @@ impl PreviewEngine {
         Self {
             tx,
             rx,
+            wake: None,
             file_gen: Arc::new(AtomicU64::new(0)),
             scrub_gen: Arc::new(AtomicU64::new(0)),
             audio_device: None,
@@ -433,6 +454,11 @@ impl PreviewEngine {
             volume: 1.0,
             muted: false,
         }
+    }
+
+    /// Install a UI wake callback invoked whenever a background preview event is sent.
+    pub fn set_wake_callback(&mut self, wake: WakeFn) {
+        self.wake = Some(wake);
     }
 
     /// Current file generation token.
@@ -470,40 +496,59 @@ impl PreviewEngine {
 
     /// Spawn background extraction for filmstrip thumbnails, waveform peaks, and keyframes.
     pub fn start_timeline_extraction(&self, req: TimelineExtractRequest) {
-        if req.has_video && req.duration_secs > 0.0 {
+        if let Some(v_idx) = req.video_stream_index
+            && req.duration_secs > 0.0
+        {
             let tx = self.tx.clone();
+            let wake = self.wake.clone();
             let gen_ref = Arc::clone(&self.file_gen);
             let p = req.path.clone();
             let file_gen = req.file_gen;
             let dur = req.duration_secs;
             let frames = req.filmstrip_frames;
             thread::spawn(move || {
-                extract_filmstrip(file_gen, &gen_ref, &p, dur, frames, &tx);
+                extract_filmstrip(
+                    FilmstripParams {
+                        file_gen,
+                        path: &p,
+                        duration_secs: dur,
+                        count: frames,
+                        video_stream_index: v_idx,
+                    },
+                    &gen_ref,
+                    &tx,
+                    &wake,
+                );
             });
 
             let tx_kf = self.tx.clone();
+            let wake_kf = self.wake.clone();
             let gen_kf = Arc::clone(&self.file_gen);
             let p_kf = req.path.clone();
             thread::spawn(move || {
-                if let Ok(kfs) = probe_keyframes(&p_kf)
+                if let Ok(kfs) = probe_keyframes(&p_kf, Some(v_idx))
                     && gen_kf.load(Ordering::Acquire) == file_gen
                 {
                     let _ = tx_kf.send(PreviewEvent::KeyframesReady {
                         file_gen,
                         keyframes: kfs,
                     });
+                    notify_wake(&wake_kf);
                 }
             });
         }
 
-        if req.has_audio && req.duration_secs > 0.0 {
+        if let Some(a_idx) = req.audio_stream_index
+            && req.duration_secs > 0.0
+        {
             let tx = self.tx.clone();
+            let wake = self.wake.clone();
             let gen_ref = Arc::clone(&self.file_gen);
             let p = req.path;
             let file_gen = req.file_gen;
             let buckets = req.waveform_buckets;
             thread::spawn(move || {
-                extract_waveform(file_gen, &gen_ref, &p, buckets, &tx);
+                extract_waveform(file_gen, &gen_ref, &p, a_idx, buckets, &tx, &wake);
             });
         }
     }
@@ -511,11 +556,13 @@ impl PreviewEngine {
     /// Decode a still image on a background thread for the preview canvas.
     pub fn load_still_image(&self, file_gen: u64, path: PathBuf, max_height: u32) {
         let tx = self.tx.clone();
+        let wake = self.wake.clone();
         let gen_ref = Arc::clone(&self.file_gen);
         thread::spawn(move || match decode_still_preview(&path, max_height) {
             Ok(frame) => {
                 if gen_ref.load(Ordering::Acquire) == file_gen {
                     let _ = tx.send(PreviewEvent::StillImageReady { file_gen, frame });
+                    notify_wake(&wake);
                 }
             }
             Err(e) => {
@@ -524,6 +571,7 @@ impl PreviewEngine {
                         file_gen,
                         message: format!("preview image load failed: {e}"),
                     });
+                    notify_wake(&wake);
                 }
             }
         });
@@ -534,6 +582,7 @@ impl PreviewEngine {
         &self,
         file_gen: u64,
         path: PathBuf,
+        video_stream_index: usize,
         timestamp_secs: f64,
         max_height: u32,
     ) {
@@ -541,6 +590,7 @@ impl PreviewEngine {
         let scrub_ref = Arc::clone(&self.scrub_gen);
         let gen_ref = Arc::clone(&self.file_gen);
         let tx = self.tx.clone();
+        let wake = self.wake.clone();
 
         thread::spawn(move || {
             if scrub_ref.load(Ordering::Acquire) != my_scrub
@@ -548,11 +598,13 @@ impl PreviewEngine {
             {
                 return;
             }
-            if let Ok(frame) = decode_single_video_frame(&path, timestamp_secs, max_height)
+            if let Ok(frame) =
+                decode_single_video_frame(&path, video_stream_index, timestamp_secs, max_height)
                 && scrub_ref.load(Ordering::Acquire) == my_scrub
                 && gen_ref.load(Ordering::Acquire) == file_gen
             {
                 let _ = tx.send(PreviewEvent::ScrubFrameReady { file_gen, frame });
+                notify_wake(&wake);
             }
         });
     }
@@ -565,7 +617,9 @@ impl PreviewEngine {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (frame_tx, frame_rx) = mpsc::sync_channel::<DecodedFrame>(4);
 
-        let (epoch, clock) = if req.has_audio && !self.headless {
+        let (epoch, clock) = if let Some(a_idx) = req.audio_stream_index
+            && !self.headless
+        {
             self.ensure_audio_device();
             if let Some(dev) = &self.audio_device {
                 let epoch = dev.ring.bump_epoch();
@@ -575,6 +629,7 @@ impl PreviewEngine {
                 let stop_a = Arc::clone(&stop_flag);
                 let params = AudioStreamParams {
                     path: req.path.clone(),
+                    audio_stream_index: a_idx,
                     start_pos: req.start_pos,
                     duration: dur,
                     sample_rate: dev.clock.sample_rate(),
@@ -595,7 +650,7 @@ impl PreviewEngine {
             (1, PlaybackClock::monotonic(req.start_pos))
         };
 
-        if req.has_video {
+        if let Some(v_idx) = req.video_stream_index {
             let (pw, ph) = compute_preview_dims(req.src_dims.0, req.src_dims.1, req.max_height);
             let pfps = req
                 .src_fps
@@ -604,6 +659,7 @@ impl PreviewEngine {
             let stop_v = Arc::clone(&stop_flag);
             let vparams = VideoStreamParams {
                 path: req.path,
+                video_stream_index: v_idx,
                 start_pos: req.start_pos,
                 duration: dur,
                 width: pw,
@@ -813,9 +869,10 @@ fn fill_audio_buffer<T, F>(
         ramp_pos = guard.1;
     }
 
-    let mut popped_any = false;
+    let mut consumed_samples = 0_usize;
+    let ch = ctx.channels.max(1);
     for (idx, slot) in data.iter_mut().enumerate() {
-        let frame_idx = idx / ctx.channels.max(1);
+        let frame_idx = idx / ch;
         let ramp = if ramp_pos + frame_idx < ctx.ramp_frames {
             (ramp_pos + frame_idx) as f32 / ctx.ramp_frames as f32
         } else {
@@ -823,7 +880,7 @@ fn fill_audio_buffer<T, F>(
         };
         let sample = match ctx.ring.pop_sample() {
             Some(s) => {
-                popped_any = true;
+                consumed_samples += 1;
                 s * gain * ramp
             }
             None => 0.0,
@@ -831,14 +888,18 @@ fn fill_audio_buffer<T, F>(
         *slot = convert(sample);
     }
 
-    let frames = (data.len() / ctx.channels.max(1)) as u64;
+    let consumed_frames = (consumed_samples / ch) as u64;
     if let Ok(mut guard) = ctx.ramp_state.try_lock() {
-        guard.1 = guard.1.saturating_add(frames as usize).min(ctx.ramp_frames);
+        guard.1 = guard
+            .1
+            .saturating_add(consumed_frames as usize)
+            .min(ctx.ramp_frames);
     }
-    if popped_any {
+    if consumed_frames > 0 {
         let ts = info.timestamp();
         let latency = ts.playback.duration_since(ts.callback);
-        ctx.clock.record_callback(cur_epoch, frames, latency);
+        ctx.clock
+            .record_callback(cur_epoch, consumed_frames, latency);
     }
 }
 
@@ -857,6 +918,7 @@ pub fn compute_preview_dims(src_w: u32, src_h: u32, max_height: u32) -> (u32, u3
 
 struct VideoStreamParams {
     path: PathBuf,
+    video_stream_index: usize,
     start_pos: f64,
     duration: f64,
     width: u32,
@@ -879,6 +941,8 @@ fn stream_video_frames(
         .args([
             "-t",
             &format!("{:.6}", params.duration),
+            "-map",
+            &format!("0:{}", params.video_stream_index),
             "-an",
             "-vf",
             &format!(
@@ -926,6 +990,7 @@ fn stream_video_frames(
 
 struct AudioStreamParams {
     path: PathBuf,
+    audio_stream_index: usize,
     start_pos: f64,
     duration: f64,
     sample_rate: u32,
@@ -944,6 +1009,8 @@ fn stream_audio_pcm(params: &AudioStreamParams, ring: &PcmRingBuffer, stop: &Ato
         .args([
             "-t",
             &format!("{:.6}", params.duration),
+            "-map",
+            &format!("0:{}", params.audio_stream_index),
             "-vn",
             "-ar",
             &params.sample_rate.to_string(),
@@ -989,17 +1056,23 @@ fn stream_audio_pcm(params: &AudioStreamParams, ring: &PcmRingBuffer, stop: &Ato
     }
 }
 
-fn extract_filmstrip(
+struct FilmstripParams<'a> {
     file_gen: u64,
-    gen_ref: &AtomicU64,
-    path: &Path,
+    path: &'a Path,
     duration_secs: f64,
     count: usize,
+    video_stream_index: usize,
+}
+
+fn extract_filmstrip(
+    params: FilmstripParams<'_>,
+    gen_ref: &AtomicU64,
     tx: &Sender<PreviewEvent>,
+    wake: &Option<WakeFn>,
 ) {
-    let n = count.clamp(4, 120);
+    let n = params.count.clamp(4, 120);
     let thumb_h = 56_u32;
-    let thumb_w = probe_path(path)
+    let thumb_w = probe_path(params.path)
         .ok()
         .and_then(|p| p.video)
         .map(|v| {
@@ -1008,11 +1081,13 @@ fn extract_filmstrip(
         })
         .unwrap_or(96);
 
-    let rate = (n as f64 / duration_secs.max(0.5)).clamp(0.05, 30.0);
+    let rate = (n as f64 / params.duration_secs.max(0.5)).clamp(0.05, 30.0);
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(path)
+        .arg(params.path)
         .args([
+            "-map",
+            &format!("0:{}", params.video_stream_index),
             "-an",
             "-vf",
             &format!("fps={rate:.6},scale={thumb_w}:{thumb_h}:flags=fast_bilinear,setsar=1"),
@@ -1036,16 +1111,16 @@ fn extract_filmstrip(
 
     let frame_len = (thumb_w as usize) * (thumb_h as usize) * 4;
     for idx in 0..n {
-        if gen_ref.load(Ordering::Acquire) != file_gen {
+        if gen_ref.load(Ordering::Acquire) != params.file_gen {
             break;
         }
         let mut buf = vec![0_u8; frame_len];
         if stdout.read_exact(&mut buf).is_err() {
             break;
         }
-        let ts = (idx as f64 / n as f64) * duration_secs;
+        let ts = (idx as f64 / n as f64) * params.duration_secs;
         let _ = tx.send(PreviewEvent::FilmstripThumb {
-            file_gen,
+            file_gen: params.file_gen,
             index: idx,
             frame: DecodedFrame {
                 timestamp_secs: ts,
@@ -1054,6 +1129,7 @@ fn extract_filmstrip(
                 rgba: buf,
             },
         });
+        notify_wake(wake);
     }
 }
 
@@ -1061,13 +1137,26 @@ fn extract_waveform(
     file_gen: u64,
     gen_ref: &AtomicU64,
     path: &Path,
+    audio_stream_index: usize,
     bucket_count: usize,
     tx: &Sender<PreviewEvent>,
+    wake: &Option<WakeFn>,
 ) {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
-        .args(["-vn", "-ac", "1", "-ar", "4000", "-f", "f32le", "pipe:1"])
+        .args([
+            "-map",
+            &format!("0:{audio_stream_index}"),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "4000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1126,10 +1215,12 @@ fn extract_waveform(
     }
 
     let _ = tx.send(PreviewEvent::WaveformReady { file_gen, buckets });
+    notify_wake(wake);
 }
 
 fn decode_single_video_frame(
     path: &Path,
+    video_stream_index: usize,
     timestamp_secs: f64,
     max_height: u32,
 ) -> Result<DecodedFrame> {
@@ -1148,6 +1239,8 @@ fn decode_single_video_frame(
     ])
     .arg(path)
     .args([
+        "-map",
+        &format!("0:{video_stream_index}"),
         "-an",
         "-frames:v",
         "1",
@@ -1246,19 +1339,29 @@ mod tests {
     }
 
     #[test]
-    fn playback_clock_subtracts_latency_and_falls_back_cleanly() {
+    fn playback_clock_anchors_buffer_start_subtracts_latency_and_falls_back() {
         let audio = Arc::new(AudioClockState::new(48_000, 2));
         audio.reset(1, 10.0);
-        // Submit 1.0s of audio with 50ms latency -> position should be ~10.95s.
+        // First buffer: 1.0s of audio -> buffer starts at 0.0s, so anchor stays 10.0s (not 11.0s!).
         audio.record_callback(1, 48_000, Duration::from_millis(50));
+        // Second buffer: starts at 1.0s -> with 50ms latency, heard position is ~10.95s.
+        audio.record_callback(1, 1024, Duration::from_millis(50));
         let mut clock = PlaybackClock::audio_master(Arc::clone(&audio), 10.0);
         let p1 = clock.position_secs();
-        assert!((10.94..=11.10).contains(&p1), "unexpected p1={p1}");
+        assert!((10.94..=11.05).contains(&p1), "unexpected p1={p1}");
+
+        // Underrun callback with 0 consumed frames must NOT advance anchor or cause drift.
+        audio.record_callback(1, 0, Duration::from_millis(50));
+        let p_underrun = clock.position_secs();
+        assert!((p_underrun - p1).abs() < 0.05);
 
         // Kill audio -> seamless transition to monotonic fallback without jumping backward.
         audio.mark_dead();
         let p2 = clock.position_secs();
-        assert!(p2 >= p1, "clock jumped backward on fallback: {p2} < {p1}");
+        assert!(
+            p2 >= p_underrun,
+            "clock jumped backward on fallback: {p2} < {p_underrun}"
+        );
         assert!(matches!(clock, PlaybackClock::Monotonic { .. }));
     }
 }

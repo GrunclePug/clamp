@@ -26,7 +26,7 @@ use crate::gui::media_view::MediaWorkspace;
 use crate::image::execute_image_plan;
 use crate::plan::MediaPlan;
 use crate::preview::{
-    DecodedFrame, PlaybackRequest, PreviewEngine, PreviewEvent, TimelineExtractRequest,
+    DecodedFrame, PlaybackRequest, PreviewEngine, PreviewEvent, TimelineExtractRequest, WakeFn,
 };
 use crate::probe::{MediaKind, probe_path};
 use crate::units::Bytes;
@@ -91,8 +91,8 @@ pub struct ClampApp {
     running_job: Option<RunningJob>,
     /// Pending async file dialog result.
     dialog_rx: Option<Receiver<Option<DialogResponse>>>,
-    /// True if background asset extraction is in progress for the current file.
-    assets_pending: bool,
+    /// Optional window wake callback invoked whenever background threads send events.
+    wake: Option<WakeFn>,
 }
 
 impl ClampApp {
@@ -115,8 +115,14 @@ impl ClampApp {
             new_preset_size: "10MB".to_owned(),
             running_job: None,
             dialog_rx: None,
-            assets_pending: false,
+            wake: None,
         }
+    }
+
+    /// Install a wake callback so background preview, worker, and dialog threads wake an idle window.
+    pub fn set_wake_callback(&mut self, wake: WakeFn) {
+        self.preview.set_wake_callback(Arc::clone(&wake));
+        self.wake = Some(wake);
     }
 
     /// Stop background playback and cancel running jobs cleanly.
@@ -127,13 +133,11 @@ impl ClampApp {
         }
     }
 
-    /// True if the window should keep polling for frames, job progress, or debounced scrubs.
+    /// True if the window should keep a 60 Hz poll timer (active playback or pending scrub debounce).
+    /// All other background work (filmstrip, waveform, scrub results, jobs, dialogs) wakes the
+    /// event loop immediately via [`Self::set_wake_callback`].
     pub fn needs_active_poll(&self) -> bool {
-        self.preview.is_playing()
-            || self.running_job.is_some()
-            || self.dialog_rx.is_some()
-            || self.media.pending_scrub.is_some()
-            || self.assets_pending
+        self.preview.is_playing() || self.media.pending_scrub.is_some()
     }
 
     /// Open any file or folder, auto-selecting Media, Archive Extract, or Archive Pack.
@@ -168,10 +172,9 @@ impl ClampApp {
                 let file_gen = self.preview.reset_for_new_file();
                 let kind = probe.kind;
                 let dur = probe.duration_secs.unwrap_or(0.0);
-                let has_video = probe.video.is_some();
-                let has_audio = probe.audio.is_some();
+                let video_idx = probe.video.as_ref().map(|v| v.index);
+                let audio_idx = probe.audio.as_ref().map(|a| a.index);
                 self.media.set_loaded_probe(probe, &self.config);
-                self.assets_pending = true;
 
                 if kind == MediaKind::Image {
                     self.preview
@@ -182,15 +185,16 @@ impl ClampApp {
                             file_gen,
                             path: path.clone(),
                             duration_secs: dur,
-                            has_video,
-                            has_audio,
+                            video_stream_index: video_idx,
+                            audio_stream_index: audio_idx,
                             filmstrip_frames: self.config.preview.filmstrip_frames,
                             waveform_buckets: self.config.preview.waveform_buckets,
                         });
-                    if has_video {
+                    if let Some(v_idx) = video_idx {
                         self.preview.request_scrub_frame(
                             file_gen,
                             path,
+                            v_idx,
                             0.0,
                             self.config.preview.max_height,
                         );
@@ -237,8 +241,8 @@ impl ClampApp {
             start_pos,
             trim_start: self.media.timeline.trim_start,
             trim_end: self.media.timeline.trim_end,
-            has_video: probe.video.is_some(),
-            has_audio: probe.audio.is_some(),
+            video_stream_index: probe.video.as_ref().map(|v| v.index),
+            audio_stream_index: probe.audio.as_ref().map(|a| a.index),
             src_dims,
             src_fps,
             max_height: self.config.preview.max_height,
@@ -285,11 +289,12 @@ impl ClampApp {
         let Some(probe) = &self.media.probe else {
             return;
         };
-        if probe.video.is_some() {
+        if let Some(v) = &probe.video {
             let file_gen = self.preview.current_gen();
             self.preview.request_scrub_frame(
                 file_gen,
                 probe.path.clone(),
+                v.index,
                 ts,
                 self.config.preview.max_height,
             );
@@ -323,14 +328,10 @@ impl ClampApp {
                     if index < self.media.timeline.filmstrip.len() {
                         let tex = upload_texture(ctx, &format!("thumb_{file_gen}_{index}"), &frame);
                         self.media.timeline.filmstrip[index] = Some(tex);
-                        if index + 1 == self.media.timeline.filmstrip.len() {
-                            self.assets_pending = false;
-                        }
                     }
                 }
                 PreviewEvent::WaveformReady { file_gen, buckets } if file_gen == cur_gen => {
                     self.media.timeline.waveform = buckets;
-                    self.assets_pending = false;
                 }
                 PreviewEvent::KeyframesReady {
                     file_gen,
@@ -344,11 +345,9 @@ impl ClampApp {
                     if file_gen == cur_gen =>
                 {
                     self.update_preview_texture(ctx, &frame);
-                    self.assets_pending = false;
                 }
                 PreviewEvent::Error { file_gen, message } if file_gen == cur_gen => {
                     self.set_err(message);
-                    self.assets_pending = false;
                 }
                 _ => {}
             }
@@ -404,6 +403,7 @@ impl ClampApp {
                     DialogResponse::OpenAny(p) => self.open_path(p),
                     DialogResponse::MediaSave(p) => {
                         self.media.output_path_text = p.to_string_lossy().into_owned();
+                        self.media.output_path_custom = true;
                     }
                     DialogResponse::PackAddFiles(paths) => self.pack.add_paths(paths),
                     DialogResponse::PackAddFolder(p) => self.pack.add_paths([p]),
@@ -771,8 +771,12 @@ impl ClampApp {
         }
         let (tx, rx) = mpsc::channel();
         self.dialog_rx = Some(rx);
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let _ = tx.send(f());
+            if let Some(cb) = &wake {
+                cb();
+            }
         });
     }
 
@@ -791,6 +795,7 @@ impl ClampApp {
         let Some(Ok(plan)) = self.media.live_plan.clone() else {
             return;
         };
+        let copy_if_already_fits = self.media.output_path_custom;
         let output_path = if self.media.output_path_text.trim().is_empty() {
             plan.default_output_path(&probe.path)
         } else {
@@ -800,8 +805,14 @@ impl ClampApp {
         let cancel: CancelToken = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
+        let wake = self.wake.clone();
 
         thread::spawn(move || {
+            let notify = || {
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            };
             let res = match &plan {
                 MediaPlan::Image(_) => execute_image_plan(
                     &probe,
@@ -814,6 +825,7 @@ impl ClampApp {
                             fraction: p.fraction,
                             label: format!("Optimizing image: {:.0}%", p.fraction * 100.0),
                         });
+                        notify();
                     },
                 ),
                 _ => execute_av_plan(
@@ -821,6 +833,7 @@ impl ClampApp {
                     &plan,
                     &output_path,
                     overwrite,
+                    copy_if_already_fits,
                     &cancel_worker,
                     |p| {
                         let _ = tx.send(WorkerEvent::Progress {
@@ -832,10 +845,16 @@ impl ClampApp {
                                 p.fraction * 100.0
                             ),
                         });
+                        notify();
                     },
                 ),
             };
             let msg = match res {
+                Ok(out) if out.skipped_already_fits && copy_if_already_fits => Ok(format!(
+                    "Copied: {} ({}) already fits target.",
+                    out.output_path.display(),
+                    out.output_bytes.format_detailed()
+                )),
                 Ok(out) if out.skipped_already_fits => Ok(format!(
                     "Skipped: {} ({}) already fits target.",
                     out.output_path.display(),
@@ -850,6 +869,7 @@ impl ClampApp {
                 Err(e) => Err(format!("{e}")),
             };
             let _ = tx.send(WorkerEvent::Finished(msg));
+            notify();
         });
 
         self.running_job = Some(RunningJob {
@@ -869,8 +889,14 @@ impl ClampApp {
         let cancel: CancelToken = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
+        let wake = self.wake.clone();
 
         thread::spawn(move || {
+            let notify = || {
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            };
             let res = pack_archive(
                 &inputs,
                 &output,
@@ -886,6 +912,7 @@ impl ClampApp {
                         fraction: frac,
                         label: format!("Packing {}", p.current_entry),
                     });
+                    notify();
                 },
             );
             let msg = match res {
@@ -898,6 +925,7 @@ impl ClampApp {
                 Err(e) => Err(format!("{e}")),
             };
             let _ = tx.send(WorkerEvent::Finished(msg));
+            notify();
         });
 
         self.running_job = Some(RunningJob {
@@ -924,8 +952,14 @@ impl ClampApp {
         let cancel: CancelToken = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
+        let wake = self.wake.clone();
 
         thread::spawn(move || {
+            let notify = || {
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            };
             let res = extract_archive(&archive, &dest, max_size, overwrite, &cancel_worker, |p| {
                 let frac = p
                     .entries_total
@@ -934,6 +968,7 @@ impl ClampApp {
                     fraction: frac,
                     label: format!("Extracting {}", p.current_entry),
                 });
+                notify();
             });
             let msg = match res {
                 Ok(out) => Ok(format!(
@@ -945,6 +980,7 @@ impl ClampApp {
                 Err(e) => Err(format!("{e}")),
             };
             let _ = tx.send(WorkerEvent::Finished(msg));
+            notify();
         });
 
         self.running_job = Some(RunningJob {

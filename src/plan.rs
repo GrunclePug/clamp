@@ -50,6 +50,22 @@ pub enum PlanError {
     /// Lossless copy requires a video or audio input.
     #[error("stream copy (--copy) is only supported for video or audio")]
     CopyNotSupported,
+    /// Animated images cannot be written to still-only formats without dropping frames.
+    #[error(
+        "animated image cannot be saved as {format:?} without dropping frames (use gif, webp, or png)"
+    )]
+    AnimatedFormatUnsupported {
+        /// Requested output format.
+        format: String,
+    },
+    /// Video/audio codecs are incompatible with the target container extension.
+    #[error("codec combination ({detail}) is not supported in .{container} container")]
+    IncompatibleContainer {
+        /// Codec description.
+        detail: String,
+        /// Target container extension.
+        container: String,
+    },
 }
 
 /// Non-fatal warnings surfaced in dry-run output and the GUI plan card.
@@ -195,6 +211,10 @@ pub struct PlannedAudioTrack {
 /// Plan for a lossless `-c copy` trim.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamCopyPlan {
+    /// Selected video stream index (`0:<idx>`), if present.
+    pub video_stream_index: Option<usize>,
+    /// Selected audio stream index (`0:<idx>`), if present.
+    pub audio_stream_index: Option<usize>,
     /// Trim start.
     pub start: Seconds,
     /// Trim end.
@@ -216,6 +236,10 @@ pub struct StreamCopyPlan {
 /// Plan for a video transcode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoPlan {
+    /// Selected source video stream index (`0:<idx>`).
+    pub video_stream_index: usize,
+    /// Selected source audio stream index (`0:<idx>`), if audio is retained.
+    pub audio_stream_index: Option<usize>,
     /// Target size ceiling (if budgeted).
     pub target_size: Option<Bytes>,
     /// Output video codec.
@@ -257,6 +281,8 @@ pub struct VideoPlan {
 /// Plan for an audio-only transcode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioPlan {
+    /// Selected source audio stream index (`0:<idx>`).
+    pub audio_stream_index: usize,
     /// Target size ceiling (if budgeted).
     pub target_size: Option<Bytes>,
     /// Output audio codec.
@@ -410,8 +436,69 @@ fn resolve_trim(
         });
     }
     let trimmed = s > 0.01 || (total_duration - e) > 0.01;
-    let dur = (e - s).max(0.1);
+    let dur = e - s;
     Ok((Seconds(s), Seconds(e), Seconds(dur), trimmed))
+}
+
+/// Resolve an appropriate container extension for the selected video and optional audio codec.
+fn resolve_video_container(video: VideoCodec, audio: Option<AudioCodec>) -> &'static str {
+    match (video, audio) {
+        (VideoCodec::Vp9, Some(AudioCodec::Aac | AudioCodec::Mp3)) => "mp4",
+        (VideoCodec::Vp9, _) => "webm",
+        _ => "mp4",
+    }
+}
+
+/// Validate that an explicit output path extension is compatible with the planned codecs.
+pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result<(), PlanError> {
+    let Some(ext) = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return Ok(());
+    };
+    match plan {
+        MediaPlan::Video(p) => {
+            if ext == "webm" {
+                if !matches!(p.codec, VideoCodec::Vp9 | VideoCodec::Av1) {
+                    return Err(PlanError::IncompatibleContainer {
+                        detail: format!("{} video", p.codec.label()),
+                        container: ext,
+                    });
+                }
+                if let Some(a) = &p.audio
+                    && a.codec != AudioCodec::Opus
+                {
+                    return Err(PlanError::IncompatibleContainer {
+                        detail: format!("{} audio", a.codec.label()),
+                        container: ext,
+                    });
+                }
+            }
+        }
+        MediaPlan::Image(p) if p.is_animated => {
+            if !matches!(ext.as_str(), "gif" | "webp" | "png" | "apng") {
+                return Err(PlanError::AnimatedFormatUnsupported { format: ext });
+            }
+        }
+        MediaPlan::Image(p) => {
+            let expected_ok = match p.output_format {
+                ImageFormat::Jpg => matches!(ext.as_str(), "jpg" | "jpeg"),
+                ImageFormat::Png => ext == "png",
+                ImageFormat::Webp => ext == "webp",
+                ImageFormat::Avif => ext == "avif",
+            };
+            if !expected_ok {
+                return Err(PlanError::IncompatibleContainer {
+                    detail: format!("{} image", p.output_format.extension().to_uppercase()),
+                    container: ext,
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn has_video_transcode_override(req: &CompressRequest) -> bool {
@@ -481,6 +568,10 @@ fn plan_video(
             .unwrap_or("mp4")
             .to_ascii_lowercase();
         return Ok(MediaPlan::StreamCopy(StreamCopyPlan {
+            video_stream_index: Some(vinfo.index),
+            audio_stream_index: (!req.no_audio)
+                .then(|| probe.audio.as_ref().map(|a| a.index))
+                .flatten(),
             start,
             end,
             snapped_start: snapped_keyframe,
@@ -525,11 +616,17 @@ fn plan_video(
 
     let has_audio = !req.no_audio && probe.audio.is_some();
     let src_audio = probe.audio.as_ref();
+    let audio_stream_index = if has_audio {
+        src_audio.map(|a| a.index)
+    } else {
+        None
+    };
     let src_audio_channels = src_audio.map_or(2, |a| a.channels.min(2));
     let src_audio_rate = src_audio.map_or(48_000, |a| a.sample_rate);
     let src_audio_bps = src_audio.and_then(|a| a.bitrate);
 
-    let d_secs = duration.as_f64();
+    let d_secs = duration.as_f64().max(0.1);
+    let container_ext = resolve_video_container(codec, has_audio.then_some(audio_codec)).to_owned();
 
     // Unbudgeted transcode (no target size, e.g. codec switch or trim + re-encode).
     let Some(target) = req.target_size else {
@@ -565,9 +662,11 @@ fn plan_video(
         let est_bytes = (((video_bps + audio_bps) as f64 * d_secs) / 8.0).round() as u64 + mux;
         let bpp = video_bps as f64 / (dims.pixels() as f64 * fps.as_f64());
         return Ok(MediaPlan::Video(VideoPlan {
+            video_stream_index: vinfo.index,
+            audio_stream_index,
             target_size: None,
             codec,
-            container_ext: codec.default_extension().to_owned(),
+            container_ext,
             hw_encoder,
             two_pass,
             dimensions: dims,
@@ -775,9 +874,11 @@ fn plan_video(
         (((video_bps + final_abps) as f64 * d_secs) / 8.0).round() as u64 + final_mux;
 
     Ok(MediaPlan::Video(VideoPlan {
+        video_stream_index: vinfo.index,
+        audio_stream_index,
         target_size: Some(target),
         codec,
-        container_ext: codec.default_extension().to_owned(),
+        container_ext,
         hw_encoder,
         two_pass,
         dimensions: dims,
@@ -838,6 +939,8 @@ fn plan_audio(
             .unwrap_or("m4a")
             .to_ascii_lowercase();
         return Ok(MediaPlan::StreamCopy(StreamCopyPlan {
+            video_stream_index: None,
+            audio_stream_index: Some(ainfo.index),
             start,
             end,
             snapped_start: snapped_keyframe,
@@ -850,7 +953,7 @@ fn plan_audio(
     }
 
     let codec = req.audio_codec.unwrap_or(cfg.defaults.audio_codec);
-    let d_secs = duration.as_f64();
+    let d_secs = duration.as_f64().max(0.1);
     let overhead = 8_192_u64;
 
     let bitrate = if let Some(pinned) = req.audio_bitrate {
@@ -901,6 +1004,7 @@ fn plan_audio(
         .map_or(Bytes(est_bytes), |t| Bytes(est_bytes.min(t.as_u64())));
 
     Ok(MediaPlan::Audio(AudioPlan {
+        audio_stream_index: ainfo.index,
         target_size: req.target_size,
         codec,
         container_ext: codec.default_extension().to_owned(),
@@ -951,6 +1055,13 @@ fn plan_image(
 
     let mut warnings = Vec::new();
     if info.is_animated {
+        if let Some(req_fmt) = req.image_format
+            && !matches!(req_fmt, ImageFormat::Png | ImageFormat::Webp)
+        {
+            return Err(PlanError::AnimatedFormatUnsupported {
+                format: req_fmt.extension().to_owned(),
+            });
+        }
         warnings.push(PlanWarning::AnimatedImageViaFfmpeg);
     }
 
@@ -1153,6 +1264,7 @@ mod tests {
             duration_secs: Some(dur),
             overall_bitrate: Some(((size as f64 * 8.0) / dur) as u64),
             video: Some(VideoStreamInfo {
+                index: 0,
                 codec_name: "h264".to_owned(),
                 coded_width: w,
                 coded_height: h,
@@ -1169,6 +1281,7 @@ mod tests {
                 start_time: 0.0,
             }),
             audio: Some(AudioStreamInfo {
+                index: 1,
                 codec_name: "aac".to_owned(),
                 sample_rate: 48_000,
                 channels: 2,

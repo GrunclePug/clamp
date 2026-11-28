@@ -16,7 +16,9 @@ use crate::config::{ArchiveFormat, AudioCodec, Config, HwBackend, ImageFormat, V
 use crate::encode::execute_av_plan;
 use crate::ffmpeg::CancelToken;
 use crate::image::execute_image_plan;
-use crate::plan::{CompressRequest, MediaPlan, format_plan_summary, plan_media};
+use crate::plan::{
+    CompressRequest, MediaPlan, format_plan_summary, plan_media, validate_output_container,
+};
 use crate::probe::{
     MediaKind, nearest_keyframe_before, probe_hw_encoder, probe_keyframes, probe_path,
 };
@@ -335,17 +337,23 @@ fn run_pack(args: &PackArgs, cfg: &Config) -> Result<()> {
     let level = args.level.unwrap_or(cfg.defaults.archive_level);
 
     let items = collect_pack_items(&args.inputs)?;
-    let total_bytes: u64 = items.iter().map(|(_, _, sz)| *sz).sum();
+    let file_count = items.iter().filter(|i| !i.is_dir).count();
+    let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
     eprintln!(
         "Pack:    {} file(s) ({}) -> {} ({}, level {level})",
-        items.len(),
+        file_count,
         Bytes(total_bytes).format_detailed(),
         output_path.display(),
         format.extension()
     );
     if args.dry_run {
-        for (_, rel, sz) in &items {
-            println!("  {:>10}  {}", Bytes(*sz), rel.display());
+        for item in &items {
+            let tag = if item.is_dir { "DIR " } else { "FILE" };
+            println!(
+                "  [{tag}] {:>10}  {}",
+                Bytes(item.size_bytes),
+                item.rel_path.display()
+            );
         }
         return Ok(());
     }
@@ -531,7 +539,8 @@ fn run_media(args: &MediaArgs, cfg: &Config) -> Result<()> {
         && (req.copy || (req.target_size.is_none() && (req.start.is_some() || req.end.is_some())))
     {
         let start_s = req.start.map_or(0.0, Seconds::as_f64);
-        probe_keyframes(&probe.path)
+        let v_idx = probe.video.as_ref().map(|v| v.index);
+        probe_keyframes(&probe.path, v_idx)
             .ok()
             .and_then(|kfs| nearest_keyframe_before(&kfs, start_s))
             .map(Seconds)
@@ -540,10 +549,12 @@ fn run_media(args: &MediaArgs, cfg: &Config) -> Result<()> {
     };
 
     let plan = plan_media(&probe, &req, cfg, hw_encoder, snapped_kf)?;
+    let explicit_output = args.output.is_some();
     let output_path = args
         .output
         .clone()
         .unwrap_or_else(|| plan.default_output_path(&probe.path));
+    validate_output_container(&plan, &output_path)?;
 
     let summary = format_plan_summary(&probe, &plan, &output_path);
     eprintln!("{summary}");
@@ -560,29 +571,45 @@ fn run_media(args: &MediaArgs, cfg: &Config) -> Result<()> {
                 let _ = io::stderr().flush();
             })?
         }
-        _ => execute_av_plan(&probe, &plan, &output_path, args.overwrite, &cancel, |p| {
-            let pct = (p.fraction * 100.0).clamp(0.0, 100.0);
-            let speed_str = p
-                .speed
-                .map_or_else(String::new, |sp| format!(" ({sp:.2}x)"));
-            let _ = write!(
-                io::stderr(),
-                "\rPass {}/{}: {:5.1}%{speed_str}   ",
-                p.pass,
-                p.total_passes,
-                pct
-            );
-            let _ = io::stderr().flush();
-        })?,
+        _ => execute_av_plan(
+            &probe,
+            &plan,
+            &output_path,
+            args.overwrite,
+            explicit_output,
+            &cancel,
+            |p| {
+                let pct = (p.fraction * 100.0).clamp(0.0, 100.0);
+                let speed_str = p
+                    .speed
+                    .map_or_else(String::new, |sp| format!(" ({sp:.2}x)"));
+                let _ = write!(
+                    io::stderr(),
+                    "\rPass {}/{}: {:5.1}%{speed_str}   ",
+                    p.pass,
+                    p.total_passes,
+                    pct
+                );
+                let _ = io::stderr().flush();
+            },
+        )?,
     };
     eprintln!();
 
     if outcome.skipped_already_fits {
-        println!(
-            "Skipped: {} ({}) already fits target.",
-            outcome.output_path.display(),
-            outcome.output_bytes.format_detailed()
-        );
+        if explicit_output {
+            println!(
+                "Copied: {} ({}) already fits target.",
+                outcome.output_path.display(),
+                outcome.output_bytes.format_detailed()
+            );
+        } else {
+            println!(
+                "Skipped: {} ({}) already fits target.",
+                outcome.output_path.display(),
+                outcome.output_bytes.format_detailed()
+            );
+        }
     } else {
         println!(
             "Done: {} ({} -> {})",

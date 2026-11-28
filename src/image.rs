@@ -21,15 +21,23 @@ use crate::ffmpeg::{
     CancelToken, ProgressUpdate, TempFileGuard, publish_temp_file, run_ffmpeg_with_progress,
     sibling_temp_path, validate_output_safety,
 };
-use crate::plan::{ImagePlan, MediaPlan};
+use crate::plan::{ImagePlan, MediaPlan, validate_output_container};
 use crate::probe::ProbeResult;
 use crate::units::{Bytes, Dimensions};
 
-/// Decoded image together with preserved color profile metadata.
+/// Decoded image together with preserved color profile and optional EXIF metadata.
 struct LoadedImage {
     img: DynamicImage,
     icc_profile: Option<Vec<u8>>,
+    exif_metadata: Option<Vec<u8>>,
     is_opaque: bool,
+}
+
+/// Optional preserved metadata passed to still encoders.
+#[derive(Clone, Copy, Default)]
+struct ImageMeta<'a> {
+    icc: Option<&'a [u8]>,
+    exif: Option<&'a [u8]>,
 }
 
 /// Execute an [`ImagePlan`] and return the resulting [`EncodeOutcome`].
@@ -48,11 +56,19 @@ where
         bail!("execute_image_plan requires MediaPlan::Image");
     };
 
+    validate_output_container(plan, output_path)?;
     validate_output_safety(&probe.path, output_path, overwrite)?;
 
     // Animated images (animated GIF, APNG, animated WebP) go through ffmpeg so frames are preserved.
     if img_plan.is_animated {
-        return execute_animated_via_ffmpeg(probe, img_plan, output_path, cancel, &mut on_progress);
+        return execute_animated_via_ffmpeg(
+            probe,
+            img_plan,
+            output_path,
+            overwrite,
+            cancel,
+            &mut on_progress,
+        );
     }
 
     on_progress(ProgressUpdate {
@@ -69,7 +85,13 @@ where
         loaded.img.clone()
     };
 
-    let icc = loaded.icc_profile.as_deref();
+    let meta = ImageMeta {
+        icc: loaded.icc_profile.as_deref(),
+        exif: img_plan
+            .keep_metadata
+            .then_some(loaded.exif_metadata.as_deref())
+            .flatten(),
+    };
     let target = img_plan.target_size.map(Bytes::as_u64);
 
     // Handle opt-in --auto-format on opaque or transparent PNGs when target is set.
@@ -80,26 +102,48 @@ where
         encode_png_auto_format(
             &working_img,
             loaded.is_opaque,
-            icc,
+            meta,
             target_bytes,
             img_plan,
             output_path,
             cancel,
         )?
     } else {
-        let (bytes, notes) = match img_plan.output_format {
-            ImageFormat::Jpg => encode_jpeg_budget(&working_img, icc, target, img_plan, cancel)?,
+        let (bytes, mut notes) = match img_plan.output_format {
+            ImageFormat::Jpg => encode_jpeg_budget(&working_img, meta, target, img_plan, cancel)?,
             ImageFormat::Png => encode_png_budget(
                 &working_img,
                 loaded.is_opaque,
-                icc,
+                meta,
                 target,
                 img_plan,
                 cancel,
             )?,
-            ImageFormat::Webp => encode_webp_budget(&working_img, icc, target, img_plan, cancel)?,
-            ImageFormat::Avif => encode_avif_via_ffmpeg(&working_img, target, img_plan, cancel)?,
+            ImageFormat::Webp => {
+                let (b, mut n) = encode_webp_budget(&working_img, target, img_plan, cancel)?;
+                if img_plan.keep_metadata && loaded.exif_metadata.is_some() {
+                    n.push(
+                        "EXIF metadata preservation is not supported for WebP output.".to_owned(),
+                    );
+                }
+                (b, n)
+            }
+            ImageFormat::Avif => {
+                let (b, mut n) = encode_avif_via_ffmpeg(&working_img, target, img_plan, cancel)?;
+                if img_plan.keep_metadata && loaded.exif_metadata.is_some() {
+                    n.push(
+                        "EXIF metadata preservation is not supported for AVIF output.".to_owned(),
+                    );
+                }
+                (b, n)
+            }
         };
+        if img_plan.keep_metadata
+            && matches!(img_plan.output_format, ImageFormat::Jpg | ImageFormat::Png)
+            && loaded.exif_metadata.is_some()
+        {
+            notes.push("EXIF metadata preserved (orientation normalized to upright).".to_owned());
+        }
         (bytes, output_path.to_path_buf(), notes)
     };
 
@@ -125,7 +169,7 @@ where
         f.write_all(&final_bytes).context("write temp image")?;
         f.sync_all().context("sync temp image")?;
     }
-    publish_temp_file(&mut guard, &final_output_path)?;
+    publish_temp_file(&mut guard, &final_output_path, overwrite)?;
 
     on_progress(ProgressUpdate {
         pass: 1,
@@ -162,6 +206,7 @@ fn load_still_image(path: &Path) -> Result<LoadedImage> {
         return Ok(LoadedImage {
             img,
             icc_profile: None,
+            exif_metadata: None,
             is_opaque,
         });
     }
@@ -173,16 +218,75 @@ fn load_still_image(path: &Path) -> Result<LoadedImage> {
     let mut decoder = reader.into_decoder().context("create image decoder")?;
     let orientation = decoder.orientation().ok();
     let icc_profile = decoder.icc_profile().ok().flatten();
+    let mut exif_metadata = decoder.exif_metadata().ok().flatten();
     let mut img = DynamicImage::from_decoder(decoder).context("decode image pixels")?;
     if let Some(orient) = orientation {
         img.apply_orientation(orient);
+        if let Some(exif) = &mut exif_metadata {
+            reset_exif_orientation_to_normal(exif);
+        }
     }
     let is_opaque = check_image_opaque(&img);
     Ok(LoadedImage {
         img,
         icc_profile,
+        exif_metadata,
         is_opaque,
     })
+}
+
+/// Reset EXIF IFD0 Orientation tag (`0x0112`) to `1` (upright) after pixels have been rotated.
+fn reset_exif_orientation_to_normal(tiff: &mut [u8]) {
+    if tiff.len() < 8 {
+        return;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return,
+    };
+    let read_u16 = |b: &[u8], o: usize| -> u16 {
+        if le {
+            u16::from_le_bytes([b[o], b[o + 1]])
+        } else {
+            u16::from_be_bytes([b[o], b[o + 1]])
+        }
+    };
+    let read_u32 = |b: &[u8], o: usize| -> u32 {
+        if le {
+            u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+        } else {
+            u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+        }
+    };
+    if read_u16(tiff, 2) != 42 {
+        return;
+    }
+    let ifd0 = read_u32(tiff, 4) as usize;
+    if ifd0 + 2 > tiff.len() {
+        return;
+    }
+    let count = read_u16(tiff, ifd0) as usize;
+    let mut pos = ifd0 + 2;
+    for _ in 0..count {
+        if pos + 12 > tiff.len() {
+            break;
+        }
+        let tag = read_u16(tiff, pos);
+        let ty = read_u16(tiff, pos + 2);
+        let cnt = read_u32(tiff, pos + 4);
+        if tag == 0x0112 && ty == 3 && cnt == 1 {
+            let val = if le {
+                1_u16.to_le_bytes()
+            } else {
+                1_u16.to_be_bytes()
+            };
+            tiff[pos + 8] = val[0];
+            tiff[pos + 9] = val[1];
+            break;
+        }
+        pos += 12;
+    }
 }
 
 fn decode_via_ffmpeg_png(path: &Path) -> Result<DynamicImage> {
@@ -237,7 +341,7 @@ pub fn resize_image(img: &DynamicImage, target: Dimensions) -> Result<DynamicIma
     Ok(dst_img)
 }
 
-fn encode_jpeg_once(img: &DynamicImage, quality: u8, icc: Option<&[u8]>) -> Result<Vec<u8>> {
+fn encode_jpeg_once(img: &DynamicImage, quality: u8, meta: ImageMeta<'_>) -> Result<Vec<u8>> {
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
     let w16 = u16::try_from(w).context("JPEG width exceeds 65535")?;
@@ -246,8 +350,11 @@ fn encode_jpeg_once(img: &DynamicImage, quality: u8, icc: Option<&[u8]>) -> Resu
     let mut enc = JpegEncoder::new(&mut buf, quality);
     enc.set_progressive(true);
     enc.set_optimized_huffman_tables(true);
-    if let Some(profile) = icc {
+    if let Some(profile) = meta.icc {
         let _ = enc.add_icc_profile(profile);
+    }
+    if let Some(exif) = meta.exif {
+        let _ = enc.add_exif_metadata(exif);
     }
     enc.encode(rgb.as_raw(), w16, h16, JpegColorType::Rgb)
         .context("encode progressive JPEG")?;
@@ -256,13 +363,13 @@ fn encode_jpeg_once(img: &DynamicImage, quality: u8, icc: Option<&[u8]>) -> Resu
 
 fn encode_jpeg_budget(
     img: &DynamicImage,
-    icc: Option<&[u8]>,
+    meta: ImageMeta<'_>,
     target: Option<u64>,
     plan: &ImagePlan,
     cancel: &CancelToken,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let Some(target_bytes) = target else {
-        return Ok((encode_jpeg_once(img, 88, icc)?, Vec::new()));
+        return Ok((encode_jpeg_once(img, 88, meta)?, Vec::new()));
     };
 
     let q_floor = plan.quality_floor.clamp(10, 95);
@@ -270,7 +377,7 @@ fn encode_jpeg_budget(
 
     // 1. Try binary-searching quality at full resolution first (quality-first).
     if let Some((best_bytes, _q)) =
-        binary_search_jpeg_quality(img, icc, target_bytes, q_floor, q_max, cancel)?
+        binary_search_jpeg_quality(img, meta, target_bytes, q_floor, q_max, cancel)?
     {
         return Ok((best_bytes, Vec::new()));
     }
@@ -278,7 +385,7 @@ fn encode_jpeg_budget(
     // 2. If resolution is pinned, drop quality below floor as a last resort before failing.
     if plan.pinned_dimensions.is_some() {
         if let Some((best_bytes, q)) =
-            binary_search_jpeg_quality(img, icc, target_bytes, 15, q_floor, cancel)?
+            binary_search_jpeg_quality(img, meta, target_bytes, 15, q_floor, cancel)?
         {
             return Ok((
                 best_bytes,
@@ -287,7 +394,7 @@ fn encode_jpeg_budget(
                 )],
             ));
         }
-        return Ok((encode_jpeg_once(img, 15, icc)?, Vec::new()));
+        return Ok((encode_jpeg_once(img, 15, meta)?, Vec::new()));
     }
 
     // 3. Binary-search downscale factor at q_floor, then re-tune quality upward within budget.
@@ -307,7 +414,7 @@ fn encode_jpeg_budget(
         let mid = 0.5 * (lo + hi);
         let dims = src_dims.scale_by(mid, false);
         let scaled = resize_image(img, dims)?;
-        let candidate = encode_jpeg_once(&scaled, q_floor, icc)?;
+        let candidate = encode_jpeg_once(&scaled, q_floor, meta)?;
         if candidate.len() as u64 <= target_bytes {
             best_fit = Some((scaled, candidate));
             lo = mid;
@@ -319,7 +426,7 @@ fn encode_jpeg_budget(
     if let Some((best_scaled, fallback_bytes)) = best_fit {
         let (bw, bh) = best_scaled.dimensions();
         let bytes =
-            binary_search_jpeg_quality(&best_scaled, icc, target_bytes, q_floor, q_max, cancel)?
+            binary_search_jpeg_quality(&best_scaled, meta, target_bytes, q_floor, q_max, cancel)?
                 .map_or(fallback_bytes, |(b, _)| b);
         return Ok((
             bytes,
@@ -331,12 +438,12 @@ fn encode_jpeg_budget(
 
     // Extreme tiny target fallback: 20% scale at quality 25.
     let tiny = resize_image(img, src_dims.scale_by(0.20, false))?;
-    Ok((encode_jpeg_once(&tiny, 25, icc)?, Vec::new()))
+    Ok((encode_jpeg_once(&tiny, 25, meta)?, Vec::new()))
 }
 
 fn binary_search_jpeg_quality(
     img: &DynamicImage,
-    icc: Option<&[u8]>,
+    meta: ImageMeta<'_>,
     target_bytes: u64,
     q_min: u8,
     q_max: u8,
@@ -351,7 +458,7 @@ fn binary_search_jpeg_quality(
             bail!("operation cancelled");
         }
         let mid = lo + (hi - lo) / 2;
-        let data = encode_jpeg_once(img, mid, icc)?;
+        let data = encode_jpeg_once(img, mid, meta)?;
         if data.len() as u64 <= target_bytes {
             best = Some((data, mid));
             if mid == q_max {
@@ -369,11 +476,11 @@ fn binary_search_jpeg_quality(
 }
 
 /// Encode a PNG with pure-Rust lossless reductions (alpha drop, grayscale, exact <=256 palette,
-/// `Compression::High` + best of `Adaptive` and `MinEntropy`, preserving ICC profile).
-pub fn encode_png_lossless_best(
+/// `Compression::High` + best of `Adaptive` and `MinEntropy`, preserving ICC/optional EXIF).
+fn encode_png_lossless_best(
     img: &DynamicImage,
     is_opaque: bool,
-    icc: Option<&[u8]>,
+    meta: ImageMeta<'_>,
 ) -> Result<Vec<u8>> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -387,7 +494,7 @@ pub fn encode_png_lossless_best(
             &exact.palette,
             exact.trns.as_deref(),
             &exact.indices,
-            icc,
+            meta,
         )?;
         return Ok(best_pal);
     }
@@ -410,7 +517,7 @@ pub fn encode_png_lossless_best(
 
     let mut best: Option<Vec<u8>> = None;
     for filter in [Filter::Adaptive, Filter::MinEntropy] {
-        let data = encode_raw_png(w, h, color_type, BitDepth::Eight, &raw, filter, icc)?;
+        let data = encode_raw_png(w, h, color_type, BitDepth::Eight, &raw, filter, meta)?;
         if best.as_ref().is_none_or(|b| data.len() < b.len()) {
             best = Some(data);
         }
@@ -475,14 +582,17 @@ fn encode_raw_png(
     depth: BitDepth,
     data: &[u8],
     filter: Filter,
-    icc: Option<&[u8]>,
+    meta: ImageMeta<'_>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut info = Info::with_size(w, h);
     info.color_type = color_type;
     info.bit_depth = depth;
-    if let Some(profile) = icc {
+    if let Some(profile) = meta.icc {
         info.icc_profile = Some(Cow::Borrowed(profile));
+    }
+    if let Some(exif) = meta.exif {
+        info.exif_metadata = Some(Cow::Borrowed(exif));
     }
     {
         let mut encoder = PngEncoder::with_info(&mut out, info).context("init PNG encoder")?;
@@ -500,7 +610,7 @@ fn encode_indexed_png(
     palette: &[u8],
     trns: Option<&[u8]>,
     indices: &[u8],
-    icc: Option<&[u8]>,
+    meta: ImageMeta<'_>,
 ) -> Result<Vec<u8>> {
     let num_colors = palette.len() / 3;
     let (depth, payload) = if num_colors <= 16 {
@@ -522,8 +632,11 @@ fn encode_indexed_png(
         if let Some(t) = trns {
             info.trns = Some(Cow::Borrowed(t));
         }
-        if let Some(profile) = icc {
+        if let Some(profile) = meta.icc {
             info.icc_profile = Some(Cow::Borrowed(profile));
+        }
+        if let Some(exif) = meta.exif {
+            info.exif_metadata = Some(Cow::Borrowed(exif));
         }
         {
             let mut encoder =
@@ -567,7 +680,7 @@ fn encode_png8_quantized(
     is_opaque: bool,
     colors: usize,
     dither: bool,
-    icc: Option<&[u8]>,
+    meta: ImageMeta<'_>,
 ) -> Result<Vec<u8>> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -659,18 +772,18 @@ fn encode_png8_quantized(
         out_idx
     };
 
-    encode_indexed_png(w, h, &palette, trns.as_deref(), &indices, icc)
+    encode_indexed_png(w, h, &palette, trns.as_deref(), &indices, meta)
 }
 
 fn encode_png_budget(
     img: &DynamicImage,
     is_opaque: bool,
-    icc: Option<&[u8]>,
+    meta: ImageMeta<'_>,
     target: Option<u64>,
     plan: &ImagePlan,
     cancel: &CancelToken,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    let lossless = encode_png_lossless_best(img, is_opaque, icc)?;
+    let lossless = encode_png_lossless_best(img, is_opaque, meta)?;
     let Some(target_bytes) = target else {
         return Ok((lossless, Vec::new()));
     };
@@ -687,7 +800,7 @@ fn encode_png_budget(
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 bail!("operation cancelled");
             }
-            let cand = encode_png8_quantized(img, is_opaque, colors, dither, icc)?;
+            let cand = encode_png8_quantized(img, is_opaque, colors, dither, meta)?;
             if cand.len() as u64 <= target_bytes {
                 if is_opaque {
                     notes.push(
@@ -716,7 +829,7 @@ fn encode_png_budget(
             }
             let dims = src_dims.scale_by(scale, false);
             let scaled = resize_image(img, dims)?;
-            let scaled_lossless = encode_png_lossless_best(&scaled, is_opaque, icc)?;
+            let scaled_lossless = encode_png_lossless_best(&scaled, is_opaque, meta)?;
             if scaled_lossless.len() as u64 <= target_bytes {
                 notes.push(format!(
                     "Scaled PNG {src_w}x{src_h} -> {}x{} to fit budget.",
@@ -731,7 +844,7 @@ fn encode_png_budget(
                 return Ok((scaled_lossless, notes));
             }
             for &colors in &[256_usize, 128, 64, 16] {
-                let cand = encode_png8_quantized(&scaled, is_opaque, colors, false, icc)?;
+                let cand = encode_png8_quantized(&scaled, is_opaque, colors, false, meta)?;
                 if cand.len() as u64 <= target_bytes {
                     notes.push(format!(
                         "Scaled PNG {src_w}x{src_h} -> {}x{} ({colors}-color palette) to fit budget.",
@@ -752,7 +865,7 @@ fn encode_png_budget(
         }
     } else {
         // Pinned resolution: try 16-color 4-bit indexed PNG as last resort.
-        let cand16 = encode_png8_quantized(img, is_opaque, 16, false, icc)?;
+        let cand16 = encode_png8_quantized(img, is_opaque, 16, false, meta)?;
         if cand16.len() < smallest.len() {
             smallest = cand16;
         }
@@ -764,14 +877,14 @@ fn encode_png_budget(
 fn encode_png_auto_format(
     img: &DynamicImage,
     is_opaque: bool,
-    icc: Option<&[u8]>,
+    meta: ImageMeta<'_>,
     target_bytes: u64,
     plan: &ImagePlan,
     output_path: &Path,
     cancel: &CancelToken,
 ) -> Result<(Vec<u8>, PathBuf, Vec<String>)> {
     // 1. Try pure lossless PNG first.
-    let lossless_png = encode_png_lossless_best(img, is_opaque, icc)?;
+    let lossless_png = encode_png_lossless_best(img, is_opaque, meta)?;
     if lossless_png.len() as u64 <= target_bytes {
         return Ok((lossless_png, output_path.to_path_buf(), Vec::new()));
     }
@@ -792,7 +905,7 @@ fn encode_png_auto_format(
     if is_opaque
         && let Some((jpg_bytes, q)) = binary_search_jpeg_quality(
             img,
-            icc,
+            meta,
             target_bytes,
             plan.quality_floor.clamp(10, 95),
             95,
@@ -810,7 +923,7 @@ fn encode_png_auto_format(
     }
 
     // 4. Fall back to standard PNG ladder.
-    let (bytes, notes) = encode_png_budget(img, is_opaque, icc, Some(target_bytes), plan, cancel)?;
+    let (bytes, notes) = encode_png_budget(img, is_opaque, meta, Some(target_bytes), plan, cancel)?;
     Ok((bytes, output_path.to_path_buf(), notes))
 }
 
@@ -823,7 +936,6 @@ fn encode_lossless_webp_in_process(img: &DynamicImage) -> Result<Vec<u8>> {
 
 fn encode_webp_budget(
     img: &DynamicImage,
-    _icc: Option<&[u8]>,
     target: Option<u64>,
     plan: &ImagePlan,
     cancel: &CancelToken,
@@ -1020,6 +1132,7 @@ fn execute_animated_via_ffmpeg<F>(
     probe: &ProbeResult,
     plan: &ImagePlan,
     output_path: &Path,
+    overwrite: bool,
     cancel: &CancelToken,
     on_progress: &mut F,
 ) -> Result<EncodeOutcome>
@@ -1034,6 +1147,12 @@ where
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| plan.extension.clone());
 
+    if !matches!(ext.as_str(), "webp" | "gif" | "png" | "apng") {
+        bail!(
+            "animated image cannot be saved as .{ext} without dropping frames (use .gif, .webp, or .png)"
+        );
+    }
+
     let scale_steps: &[f64] = if plan.pinned_dimensions.is_some() {
         &[1.0]
     } else {
@@ -1047,6 +1166,9 @@ where
             plan.source_dimensions.scale_by(scale, true)
         };
         let mut args = vec!["-i".to_owned(), probe.path.to_string_lossy().into_owned()];
+        if !plan.keep_metadata {
+            args.extend(["-map_metadata".to_owned(), "-1".to_owned()]);
+        }
         match ext.as_str() {
             "webp" => {
                 args.extend([
@@ -1061,6 +1183,8 @@ where
                     plan.quality_floor.to_string(),
                     "-loop".to_owned(),
                     "0".to_owned(),
+                    "-f".to_owned(),
+                    "webp".to_owned(),
                 ]);
             }
             "gif" => {
@@ -1070,19 +1194,26 @@ where
                         "scale={}:{}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer",
                         target_dims.width, target_dims.height
                     ),
+                    "-f".to_owned(),
+                    "gif".to_owned(),
                 ]);
             }
-            _ => {
+            "png" | "apng" => {
                 args.extend([
                     "-vf".to_owned(),
                     format!(
                         "scale={}:{}:flags=lanczos",
                         target_dims.width, target_dims.height
                     ),
+                    "-c:v".to_owned(),
+                    "apng".to_owned(),
                     "-plays".to_owned(),
                     "0".to_owned(),
+                    "-f".to_owned(),
+                    "apng".to_owned(),
                 ]);
             }
+            _ => unreachable!("checked above"),
         }
         args.push(guard.path().to_string_lossy().into_owned());
 
@@ -1098,7 +1229,7 @@ where
             .context("stat animated image output")?
             .len();
         if plan.target_size.is_none_or(|t| out_bytes <= t.as_u64()) {
-            publish_temp_file(&mut guard, output_path)?;
+            publish_temp_file(&mut guard, output_path, overwrite)?;
             return Ok(EncodeOutcome {
                 output_path: output_path.to_path_buf(),
                 input_bytes: probe.file_size(),

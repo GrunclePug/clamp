@@ -80,8 +80,9 @@ impl ArchivePackWorkspace {
         }
         match collect_pack_items(&self.inputs) {
             Ok(items) => {
-                let bytes: u64 = items.iter().map(|(_, _, sz)| *sz).sum();
-                self.cached_totals = (items.len(), bytes);
+                let files = items.iter().filter(|i| !i.is_dir).count();
+                let bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+                self.cached_totals = (files, bytes);
             }
             Err(_) => {
                 self.cached_totals = (self.inputs.len(), 0);

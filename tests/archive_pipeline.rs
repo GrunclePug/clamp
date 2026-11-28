@@ -167,3 +167,192 @@ fn blocks_tar_symlink_and_zip_bomb_limit() {
         "unexpected error: {err}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn rejects_existing_and_dangling_symlink_destinations() {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("payload.zip");
+    {
+        let mut zw = ZipWriter::new(File::create(&archive).unwrap());
+        zw.start_file("doc.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"new-contents").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. Existing symlink pointing outside dest.
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, b"keep-safe").unwrap();
+    let dest_existing = dir.path().join("dest_existing");
+    fs::create_dir_all(&dest_existing).unwrap();
+    std::os::unix::fs::symlink(&outside, dest_existing.join("doc.txt")).unwrap();
+
+    for overwrite in [false, true] {
+        let err = extract_archive(
+            &archive,
+            &dest_existing,
+            Bytes::parse("10MB").unwrap(),
+            overwrite,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink error (overwrite={overwrite}), got: {err}"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-safe");
+    }
+
+    // 2. Dangling symlink pointing to non-existent outside path.
+    let dangling_target = dir.path().join("never_create.txt");
+    let dest_dangling = dir.path().join("dest_dangling");
+    fs::create_dir_all(&dest_dangling).unwrap();
+    std::os::unix::fs::symlink(&dangling_target, dest_dangling.join("doc.txt")).unwrap();
+
+    for overwrite in [false, true] {
+        let err = extract_archive(
+            &archive,
+            &dest_dangling,
+            Bytes::parse("10MB").unwrap(),
+            overwrite,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected dangling symlink error (overwrite={overwrite}), got: {err}"
+        );
+        assert!(!dangling_target.exists());
+    }
+}
+
+#[test]
+fn overwrite_preserves_existing_file_on_zip_bomb_limit_error() {
+    let dir = TempDir::new().unwrap();
+    let bomb_zip = dir.path().join("bomb.zip");
+    {
+        let mut zw = ZipWriter::new(File::create(&bomb_zip).unwrap());
+        zw.start_file("big.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(&vec![b'B'; 200_000]).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let dest = dir.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let existing = dest.join("big.txt");
+    fs::write(&existing, b"original-data").unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let err = extract_archive(
+        &bomb_zip,
+        &dest,
+        Bytes::parse("50KB").unwrap(),
+        true,
+        &cancel,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("zip bomb") || err.to_string().contains("maximum unpacked size"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        b"original-data",
+        "existing file must remain intact when bounded extraction fails"
+    );
+}
+
+#[test]
+fn preserves_empty_directories_in_zip_and_targz() {
+    let dir = TempDir::new().unwrap();
+    let src_root = dir.path().join("tree");
+    fs::create_dir_all(src_root.join("empty_sub/nested_empty")).unwrap();
+    fs::write(src_root.join("readme.txt"), b"hello").unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    for (fmt, name) in [
+        (ArchiveFormat::Zip, "dirs.zip"),
+        (ArchiveFormat::TarGz, "dirs.tar.gz"),
+    ] {
+        let archive = dir.path().join(name);
+        pack_archive(
+            std::slice::from_ref(&src_root),
+            &archive,
+            fmt,
+            6,
+            false,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+
+        let dest = dir.path().join(format!("out_{}", fmt.extension()));
+        extract_archive(
+            &archive,
+            &dest,
+            Bytes::parse("10MB").unwrap(),
+            false,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(
+            dest.join("tree/empty_sub/nested_empty").is_dir(),
+            "empty nested directory missing for {fmt:?}"
+        );
+        assert_eq!(fs::read(dest.join("tree/readme.txt")).unwrap(), b"hello");
+    }
+}
+
+#[test]
+fn extracts_targz_rooted_at_dot_slash() {
+    let dir = TempDir::new().unwrap();
+    let tar_path = dir.path().join("rooted.tar.gz");
+    {
+        let gz = GzEncoder::new(File::create(&tar_path).unwrap(), Compression::fast());
+        let mut b = tar::Builder::new(gz);
+
+        let mut dir_hdr = tar::Header::new_gnu();
+        dir_hdr.set_entry_type(tar::EntryType::Directory);
+        dir_hdr.set_size(0);
+        dir_hdr.set_mode(0o755);
+        dir_hdr.set_cksum();
+        b.append_data(&mut dir_hdr, "./", std::io::empty()).unwrap();
+
+        let data = b"hello from dot-slash tar";
+        let mut file_hdr = tar::Header::new_gnu();
+        file_hdr.set_entry_type(tar::EntryType::Regular);
+        file_hdr.set_size(data.len() as u64);
+        file_hdr.set_mode(0o644);
+        file_hdr.set_cksum();
+        b.append_data(&mut file_hdr, "./hello.txt", &data[..])
+            .unwrap();
+
+        b.into_inner().unwrap().finish().unwrap();
+    }
+
+    let dest = dir.path().join("dot_out");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let out = extract_archive(
+        &tar_path,
+        &dest,
+        Bytes::parse("10MB").unwrap(),
+        false,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.files_extracted, 1);
+    assert_eq!(
+        fs::read(dest.join("hello.txt")).unwrap(),
+        b"hello from dot-slash tar"
+    );
+}

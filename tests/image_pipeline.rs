@@ -2,10 +2,14 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use image::{DynamicImage, GenericImageView, ImageFormat as ImgFmt, Rgba, RgbaImage};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageFormat as ImgFmt, ImageReader, Rgba,
+    RgbaImage,
+};
 use tempfile::TempDir;
 
 use clamp::config::{Config, ImageFormat};
@@ -193,4 +197,100 @@ fn animated_gif_is_detected_and_not_flattened() {
         detect_animated_image(&output, "gif").unwrap(),
         "output GIF must retain multiple frames"
     );
+}
+
+#[test]
+fn apng_preserves_animation_and_rejects_non_animated_output_format() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("anim.png");
+    let output = dir.path().join("anim_out.png");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=5:duration=1",
+            "-c:v",
+            "apng",
+            "-plays",
+            "0",
+            "-f",
+            "apng",
+        ])
+        .arg(&input)
+        .status()
+        .expect("spawn ffmpeg for APNG");
+    assert!(status.success());
+
+    let probe = probe_path(&input).unwrap();
+    assert!(probe.image.as_ref().unwrap().is_animated);
+
+    let cfg = Config::default();
+    // Non-animated target format must be rejected during planning.
+    let bad_req = CompressRequest {
+        image_format: Some(ImageFormat::Jpg),
+        force: true,
+        ..Default::default()
+    };
+    let err = plan_media(&probe, &bad_req, &cfg, None, None).unwrap_err();
+    assert!(err.to_string().contains("animated"));
+
+    // Default .png output must succeed using explicit APNG muxer and retain frames.
+    let req = CompressRequest {
+        force: true,
+        ..Default::default()
+    };
+    let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let outcome = execute_image_plan(&probe, &plan, &output, false, &cancel, |_| {}).unwrap();
+    assert!(outcome.output_bytes.as_u64() > 0);
+    assert!(
+        detect_animated_image(&output, "png").unwrap(),
+        "output APNG must remain animated"
+    );
+}
+
+#[test]
+fn keep_metadata_preserves_normalized_exif_on_jpeg_and_png() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("rotated.jpg");
+    write_exif_rotated_jpeg(&input, 320, 160);
+
+    let probe = probe_path(&input).unwrap();
+    let cfg = Config::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    for (fmt, out_name) in [
+        (ImageFormat::Jpg, "kept.jpg"),
+        (ImageFormat::Png, "kept.png"),
+    ] {
+        let output = dir.path().join(out_name);
+        let req = CompressRequest {
+            image_format: Some(fmt),
+            keep_metadata: true,
+            force: true,
+            ..Default::default()
+        };
+        let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
+        let outcome = execute_image_plan(&probe, &plan, &output, false, &cancel, |_| {}).unwrap();
+        assert!(outcome.output_bytes.as_u64() > 0);
+
+        let mut decoder = ImageReader::open(&output)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        let exif = decoder.exif_metadata().unwrap();
+        assert!(exif.is_some(), "expected preserved EXIF for {out_name}");
+        assert_eq!(
+            decoder.orientation().unwrap(),
+            image::metadata::Orientation::NoTransforms,
+            "preserved EXIF orientation must be normalized to upright for {out_name}"
+        );
+    }
 }
