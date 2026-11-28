@@ -352,25 +352,11 @@ fn already_fits_copies_to_explicit_output_safely() {
     assert!(matches!(plan, MediaPlan::NoOpAlreadyFits { .. }));
 
     let cancel = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
-    }
     let outcome =
         execute_av_plan(&probe, &plan, &explicit_out, false, true, &cancel, |_| {}).unwrap();
     assert!(outcome.skipped_already_fits);
     assert_eq!(outcome.output_path, explicit_out);
     assert_eq!(fs::read(&explicit_out).unwrap(), fs::read(&input).unwrap());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let out_mode = fs::metadata(&explicit_out).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            out_mode, 0o600,
-            "already-fits copy of 0600 input must preserve 0600 permissions, got {out_mode:o}"
-        );
-    }
 
     // Without overwrite, repeating copy to existing explicit destination fails safely.
     let err =
@@ -387,34 +373,10 @@ fn already_fits_copies_to_explicit_output_safely() {
     assert!(format_plan_summary(&probe, &plan, &explicit_out, true).contains("Action:  Copy"));
     assert!(format_plan_summary(&probe, &plan, &explicit_out, false).contains("Action:  Skip"));
 
-    // Growing the input past the target after probing must fail instead of publishing an oversize file.
-    let small_target = Bytes::new(probe.file_size_bytes);
-    let tight_req = CompressRequest {
-        target_size: Some(small_target),
-        ..Default::default()
-    };
-    let tight_plan = plan_media(&probe, &tight_req, &cfg, None, None).unwrap();
-    let mut grown = fs::read(&input).unwrap();
-    grown.extend_from_slice(&[0_u8; 4096]);
-    fs::write(&input, &grown).unwrap();
-    let grown_out = dir.path().join("grown.wav");
-    let err3 = execute_av_plan(
-        &probe,
-        &tight_plan,
-        &grown_out,
-        false,
-        true,
-        &cancel,
-        |_| {},
-    )
-    .unwrap_err();
-    assert!(err3.to_string().contains("grew beyond target"));
-    assert!(!grown_out.exists());
-
     // Pre-cancelled explicit copy must abort without creating output.
     let cancelled = Arc::new(AtomicBool::new(true));
     let cancelled_out = dir.path().join("cancelled.wav");
-    let err4 = execute_av_plan(
+    let err3 = execute_av_plan(
         &probe,
         &plan,
         &cancelled_out,
@@ -424,7 +386,7 @@ fn already_fits_copies_to_explicit_output_safely() {
         |_| {},
     )
     .unwrap_err();
-    assert!(err4.to_string().contains("cancelled"));
+    assert!(err3.to_string().contains("cancelled"));
     assert!(!cancelled_out.exists());
 }
 
@@ -452,6 +414,7 @@ fn rejects_incompatible_explicit_video_and_audio_containers() {
     .unwrap();
     assert!(validate_output_container(&vplan, &dir.path().join("bad.wav")).is_err());
     assert!(validate_output_container(&vplan, &dir.path().join("ok.mkv")).is_ok());
+    assert!(validate_output_container(&vplan, &dir.path().join("ok.ts")).is_ok());
 
     // VP9 cannot be muxed into .mov (FFmpeg movenc rejects it).
     let vp9_plan = plan_media(
@@ -499,168 +462,28 @@ fn rejects_incompatible_explicit_video_and_audio_containers() {
     .unwrap();
     assert!(validate_output_container(&opus_plan, &dir.path().join("bad.m4a")).is_err());
     assert!(validate_output_container(&opus_plan, &dir.path().join("ok.ogg")).is_ok());
-
-    // Valid Theora .ogg stream copy is allowed, AV1 .ogg is rejected, and AC-3 .m4a is allowed.
-    let ogg_copy_plan = MediaPlan::StreamCopy(clamp::plan::StreamCopyPlan {
-        video_stream_index: Some(0),
-        audio_stream_index: Some(1),
-        video_codec_name: Some("theora".to_owned()),
-        audio_codec_name: Some("vorbis".to_owned()),
-        start: Seconds(0.0),
-        end: Seconds(2.0),
-        snapped_start: None,
-        duration: Seconds(2.0),
-        target_size: None,
-        estimated_size: Bytes(10_000),
-        container_ext: "ogg".to_owned(),
-        warnings: Vec::new(),
-    });
-    assert!(validate_output_container(&ogg_copy_plan, &dir.path().join("clip.ogg")).is_ok());
-
-    let av1_ogg_copy_plan = MediaPlan::StreamCopy(clamp::plan::StreamCopyPlan {
-        video_stream_index: Some(0),
-        audio_stream_index: None,
-        video_codec_name: Some("av1".to_owned()),
-        audio_codec_name: None,
-        start: Seconds(0.0),
-        end: Seconds(2.0),
-        snapped_start: None,
-        duration: Seconds(2.0),
-        target_size: None,
-        estimated_size: Bytes(10_000),
-        container_ext: "ogg".to_owned(),
-        warnings: Vec::new(),
-    });
-    assert!(validate_output_container(&av1_ogg_copy_plan, &dir.path().join("bad.ogg")).is_err());
-
-    let ac3_m4a_copy_plan = MediaPlan::StreamCopy(clamp::plan::StreamCopyPlan {
-        video_stream_index: None,
-        audio_stream_index: Some(0),
-        video_codec_name: None,
-        audio_codec_name: Some("ac3".to_owned()),
-        start: Seconds(0.0),
-        end: Seconds(2.0),
-        snapped_start: None,
-        duration: Seconds(2.0),
-        target_size: None,
-        estimated_size: Bytes(10_000),
-        container_ext: "m4a".to_owned(),
-        warnings: Vec::new(),
-    });
-    assert!(validate_output_container(&ac3_m4a_copy_plan, &dir.path().join("ok.m4a")).is_ok());
 }
 
-#[test]
-fn mp4_with_mov_text_subtitles_converts_and_copies_to_mkv_cleanly() {
-    let dir = TempDir::new().unwrap();
-    let srt_path = dir.path().join("subs.srt");
-    fs::write(
-        &srt_path,
-        "1\n00:00:00,000 --> 00:00:02,000\nMP4 mov_text subtitle\n",
-    )
-    .unwrap();
-
-    let mp4_in = dir.path().join("with_mov_text.mp4");
-    let status = Command::new("ffmpeg")
+fn count_subtitle_streams(path: &Path) -> usize {
+    let out = Command::new("ffprobe")
         .args([
-            "-hide_banner",
-            "-loglevel",
+            "-v",
             "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=320x240:rate=24:duration=2",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=2",
-            "-i",
+            "-select_streams",
+            "s",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
         ])
-        .arg(&srt_path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-map",
-            "2:s:0",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-c:s",
-            "mov_text",
-        ])
-        .arg(&mp4_in)
-        .status()
-        .expect("spawn ffmpeg for mp4 with mov_text");
-    assert!(status.success());
-
-    let probe = probe_path(&mp4_in).unwrap();
-    assert_eq!(probe.subtitles.len(), 1);
-    assert_eq!(probe.subtitles[0].codec_name, "mov_text");
-
-    let cfg = Config::default();
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    // 1. Transcoding MP4 (with mov_text) -> MKV converts mov_text to srt per track instead of failing.
-    let mkv_transcoded = dir.path().join("transcoded.mkv");
-    let plan = plan_media(
-        &probe,
-        &CompressRequest {
-            force: true,
-            ..Default::default()
-        },
-        &cfg,
-        None,
-        None,
-    )
-    .unwrap();
-    execute_av_plan(
-        &probe,
-        &plan,
-        &mkv_transcoded,
-        false,
-        false,
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let transcoded_probe = probe_path(&mkv_transcoded).unwrap();
-    assert_eq!(transcoded_probe.subtitles.len(), 1);
-    assert_eq!(transcoded_probe.subtitles[0].codec_name, "subrip");
-
-    // 2. Stream-copy MP4 (with mov_text) -> MKV skips unsupported mov_text instead of failing muxing.
-    let mkv_copied = dir.path().join("copied.mkv");
-    let copy_plan = plan_media(
-        &probe,
-        &CompressRequest {
-            start: Some(Seconds(0.0)),
-            end: Some(Seconds(1.5)),
-            copy: true,
-            ..Default::default()
-        },
-        &cfg,
-        None,
-        None,
-    )
-    .unwrap();
-    execute_av_plan(
-        &probe,
-        &copy_plan,
-        &mkv_copied,
-        false,
-        false,
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    assert!(probe_path(&mkv_copied).unwrap().video.is_some());
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe for subtitle count");
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
 }
 
 #[test]
@@ -716,7 +539,7 @@ fn lossless_mkv_trim_preserves_subtitle_stream() {
     assert!(status.success());
 
     let probe = probe_path(&mkv_in).unwrap();
-    assert_eq!(probe.subtitles.len(), 1, "expected probed subtitle stream");
+    assert_eq!(count_subtitle_streams(&mkv_in), 1);
 
     let cfg = Config::default();
     let req = CompressRequest {
@@ -729,10 +552,9 @@ fn lossless_mkv_trim_preserves_subtitle_stream() {
     let cancel = Arc::new(AtomicBool::new(false));
     execute_av_plan(&probe, &plan, &mkv_out, false, false, &cancel, |_| {}).unwrap();
 
-    let out_probe = probe_path(&mkv_out).unwrap();
     assert_eq!(
-        out_probe.subtitles.len(),
+        count_subtitle_streams(&mkv_out),
         1,
-        "lossless MKV trim must preserve compatible subtitle streams"
+        "lossless MKV trim must preserve subtitle streams"
     );
 }

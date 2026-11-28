@@ -359,9 +359,7 @@ fn extracts_targz_rooted_at_dot_slash() {
 
 #[cfg(unix)]
 #[test]
-fn blocks_symlink_higher_up_inside_extraction_root_and_preserves_permissions() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn blocks_symlink_higher_up_inside_extraction_root() {
     let dir = TempDir::new().unwrap();
     let archive = dir.path().join("nested.zip");
     {
@@ -373,7 +371,6 @@ fn blocks_symlink_higher_up_inside_extraction_root_and_preserves_permissions() {
     }
 
     // Create dest/a -> outside_dir, where outside_dir/b already exists as a real directory.
-    // Walking only from parent upward and stopping at the first existing dir (`b`) would miss `a`!
     let outside = dir.path().join("outside");
     fs::create_dir_all(outside.join("b")).unwrap();
     let dest = dir.path().join("dest");
@@ -395,41 +392,6 @@ fn blocks_symlink_higher_up_inside_extraction_root_and_preserves_permissions() {
         "expected symlink ancestor rejection, got: {err}"
     );
     assert!(!outside.join("b/c.txt").exists());
-
-    // Verify new files do not end up 0600 and overwriting preserves ordinary mode (0640).
-    let clean_dest = dir.path().join("clean_dest");
-    extract_archive(
-        &archive,
-        &clean_dest,
-        Bytes::parse("10MB").unwrap(),
-        false,
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let extracted_file = clean_dest.join("a/b/c.txt");
-    let new_mode = fs::metadata(&extracted_file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        new_mode & 0o600,
-        0o600,
-        "new extracted file should be user rw, got {new_mode:o}"
-    );
-    // Explicitly set group-readable 0640 and verify overwrite preserves it.
-    fs::set_permissions(&extracted_file, fs::Permissions::from_mode(0o640)).unwrap();
-    extract_archive(
-        &archive,
-        &clean_dest,
-        Bytes::parse("10MB").unwrap(),
-        true,
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let overwritten_mode = fs::metadata(&extracted_file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        overwritten_mode, 0o640,
-        "overwrite must preserve destination permissions (0640), got {overwritten_mode:o}"
-    );
 }
 
 #[test]

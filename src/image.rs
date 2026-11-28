@@ -41,6 +41,32 @@ struct ImageMeta<'a> {
     exif: Option<&'a [u8]>,
 }
 
+/// Maximum EXIF payload size fitting in a single JPEG APP1 segment (`65535 - 2 - 6`).
+const JPEG_MAX_EXIF_BYTES: usize = 65_527;
+
+fn push_exif_note(
+    notes: &mut Vec<String>,
+    meta: ImageMeta<'_>,
+    preserved: bool,
+    format_label: &str,
+) {
+    let Some(exif) = meta.exif else {
+        return;
+    };
+    if preserved {
+        notes.push("EXIF metadata preserved (orientation normalized to upright).".to_owned());
+    } else if format_label == "JPG" && exif.len() > JPEG_MAX_EXIF_BYTES {
+        notes.push(
+            "EXIF metadata could not be preserved in JPEG output (exceeds JPEG APP1 capacity)."
+                .to_owned(),
+        );
+    } else {
+        notes.push(format!(
+            "EXIF metadata preservation is not supported for {format_label} output."
+        ));
+    }
+}
+
 /// Execute an [`ImagePlan`] and return the resulting [`EncodeOutcome`].
 pub fn execute_image_plan<F>(
     probe: &ProbeResult,
@@ -96,7 +122,7 @@ where
     let target = img_plan.target_size.map(Bytes::as_u64);
 
     // Handle opt-in --auto-format on opaque or transparent PNGs when target is set.
-    let (final_bytes, final_output_path, mut notes, exif_embedded) = if img_plan.auto_format
+    let (final_bytes, final_output_path, mut notes) = if img_plan.auto_format
         && img_plan.output_format == ImageFormat::Png
         && let Some(target_bytes) = target
     {
@@ -110,10 +136,15 @@ where
             cancel,
         )?
     } else {
-        let (bytes, notes, exif_ok) = match img_plan.output_format {
-            ImageFormat::Jpg => encode_jpeg_budget(&working_img, meta, target, img_plan, cancel)?,
+        let (bytes, mut notes) = match img_plan.output_format {
+            ImageFormat::Jpg => {
+                let (b, mut n) = encode_jpeg_budget(&working_img, meta, target, img_plan, cancel)?;
+                let fits = meta.exif.is_some_and(|e| e.len() <= JPEG_MAX_EXIF_BYTES);
+                push_exif_note(&mut n, meta, fits, "JPG");
+                (b, n)
+            }
             ImageFormat::Png => {
-                let (b, n) = encode_png_budget(
+                let (b, mut n) = encode_png_budget(
                     &working_img,
                     loaded.is_opaque,
                     meta,
@@ -121,38 +152,24 @@ where
                     img_plan,
                     cancel,
                 )?;
-                (b, n, meta.exif.is_some())
+                push_exif_note(&mut n, meta, true, "PNG");
+                (b, n)
             }
             ImageFormat::Webp => encode_webp_budget(&working_img, meta, target, img_plan, cancel)?,
             ImageFormat::Avif => {
-                let (b, n) = encode_avif_via_ffmpeg(&working_img, target, img_plan, cancel)?;
-                (b, n, false)
+                let (b, mut n) = encode_avif_via_ffmpeg(&working_img, target, img_plan, cancel)?;
+                push_exif_note(&mut n, meta, false, "AVIF");
+                (b, n)
             }
         };
-        (bytes, output_path.to_path_buf(), notes, exif_ok)
+        if !img_plan.keep_metadata {
+            notes.push("EXIF/GPS metadata stripped (color profile preserved).".to_owned());
+        }
+        (bytes, output_path.to_path_buf(), notes)
     };
 
-    if img_plan.keep_metadata && loaded.exif_metadata.is_some() {
-        if exif_embedded {
-            notes.push("EXIF metadata preserved (orientation normalized to upright).".to_owned());
-        } else {
-            let actual_ext = final_output_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_else(|| img_plan.output_format.extension().to_owned());
-            if matches!(actual_ext.as_str(), "jpg" | "jpeg") {
-                notes.push(
-                    "EXIF metadata could not be preserved in JPEG output (exceeds JPEG APP1 capacity)."
-                        .to_owned(),
-                );
-            } else {
-                notes.push(format!(
-                    "EXIF metadata preservation is not supported for {} output.",
-                    actual_ext.to_uppercase()
-                ));
-            }
-        }
+    if img_plan.auto_format && !img_plan.keep_metadata {
+        notes.push("EXIF/GPS metadata stripped (color profile preserved).".to_owned());
     }
 
     if let Some(target_bytes) = target
@@ -171,13 +188,11 @@ where
 
     let staging = StagingOutput::new(&final_output_path)?;
     {
-        // Always stage with umask-derived permissions inside the verified 0700 staging dir;
-        // `publish` preserves existing file permissions when overwriting an existing file.
-        let mut f = staging.create_file(false)?;
+        let mut f = staging.create_file()?;
         f.write_all(&final_bytes).context("write temp image")?;
         f.sync_all().context("sync temp image")?;
     }
-    staging.publish(overwrite, None, Some(cancel))?;
+    staging.publish(overwrite, Some(cancel))?;
 
     on_progress(ProgressUpdate {
         pass: 1,
@@ -185,10 +200,6 @@ where
         fraction: 1.0,
         ..Default::default()
     });
-
-    if !img_plan.keep_metadata {
-        notes.push("EXIF/GPS metadata stripped (color profile preserved).".to_owned());
-    }
 
     Ok(EncodeOutcome {
         output_path: final_output_path,
@@ -295,11 +306,7 @@ pub fn resize_image(img: &DynamicImage, target: Dimensions) -> Result<DynamicIma
     Ok(dst_img)
 }
 
-fn encode_jpeg_once(
-    img: &DynamicImage,
-    quality: u8,
-    meta: ImageMeta<'_>,
-) -> Result<(Vec<u8>, bool)> {
+fn encode_jpeg_once(img: &DynamicImage, quality: u8, meta: ImageMeta<'_>) -> Result<Vec<u8>> {
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
     let w16 = u16::try_from(w).context("JPEG width exceeds 65535")?;
@@ -311,14 +318,12 @@ fn encode_jpeg_once(
     if let Some(profile) = meta.icc {
         let _ = enc.add_icc_profile(profile);
     }
-    let exif_embedded = if let Some(exif) = meta.exif {
-        enc.add_exif_metadata(exif).is_ok()
-    } else {
-        false
-    };
+    if let Some(exif) = meta.exif {
+        let _ = enc.add_exif_metadata(exif);
+    }
     enc.encode(rgb.as_raw(), w16, h16, JpegColorType::Rgb)
         .context("encode progressive JPEG")?;
-    Ok((buf, exif_embedded))
+    Ok(buf)
 }
 
 fn encode_jpeg_budget(
@@ -327,25 +332,24 @@ fn encode_jpeg_budget(
     target: Option<u64>,
     plan: &ImagePlan,
     cancel: &CancelToken,
-) -> Result<(Vec<u8>, Vec<String>, bool)> {
+) -> Result<(Vec<u8>, Vec<String>)> {
     let Some(target_bytes) = target else {
-        let (bytes, exif_ok) = encode_jpeg_once(img, 88, meta)?;
-        return Ok((bytes, Vec::new(), exif_ok));
+        return Ok((encode_jpeg_once(img, 88, meta)?, Vec::new()));
     };
 
     let q_floor = plan.quality_floor.clamp(10, 95);
     let q_max = 95_u8.max(q_floor);
 
     // 1. Try binary-searching quality at full resolution first (quality-first).
-    if let Some((best_bytes, _q, exif_ok)) =
+    if let Some((best_bytes, _q)) =
         binary_search_jpeg_quality(img, meta, target_bytes, q_floor, q_max, cancel)?
     {
-        return Ok((best_bytes, Vec::new(), exif_ok));
+        return Ok((best_bytes, Vec::new()));
     }
 
     // 2. If resolution is pinned, drop quality below floor as a last resort before failing.
     if plan.pinned_dimensions.is_some() {
-        if let Some((best_bytes, q, exif_ok)) =
+        if let Some((best_bytes, q)) =
             binary_search_jpeg_quality(img, meta, target_bytes, 15, q_floor, cancel)?
         {
             return Ok((
@@ -353,11 +357,9 @@ fn encode_jpeg_budget(
                 vec![format!(
                     "Pinned resolution required dropping JPEG quality to {q} (below floor {q_floor})."
                 )],
-                exif_ok,
             ));
         }
-        let (bytes, exif_ok) = encode_jpeg_once(img, 15, meta)?;
-        return Ok((bytes, Vec::new(), exif_ok));
+        return Ok((encode_jpeg_once(img, 15, meta)?, Vec::new()));
     }
 
     // 3. Binary-search downscale factor at q_floor, then re-tune quality upward within budget.
@@ -368,7 +370,7 @@ fn encode_jpeg_budget(
     };
     let mut lo = 0.20_f64;
     let mut hi = 0.98_f64;
-    let mut best_fit: Option<(DynamicImage, Vec<u8>, bool)> = None;
+    let mut best_fit: Option<(DynamicImage, Vec<u8>)> = None;
 
     for _ in 0..7 {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -377,33 +379,31 @@ fn encode_jpeg_budget(
         let mid = 0.5 * (lo + hi);
         let dims = src_dims.scale_by(mid, false);
         let scaled = resize_image(img, dims)?;
-        let (candidate, exif_ok) = encode_jpeg_once(&scaled, q_floor, meta)?;
+        let candidate = encode_jpeg_once(&scaled, q_floor, meta)?;
         if candidate.len() as u64 <= target_bytes {
-            best_fit = Some((scaled, candidate, exif_ok));
+            best_fit = Some((scaled, candidate));
             lo = mid;
         } else {
             hi = mid;
         }
     }
 
-    if let Some((best_scaled, fallback_bytes, fallback_exif)) = best_fit {
+    if let Some((best_scaled, fallback_bytes)) = best_fit {
         let (bw, bh) = best_scaled.dimensions();
-        let (bytes, exif_ok) =
+        let bytes =
             binary_search_jpeg_quality(&best_scaled, meta, target_bytes, q_floor, q_max, cancel)?
-                .map_or((fallback_bytes, fallback_exif), |(b, _, e)| (b, e));
+                .map_or(fallback_bytes, |(b, _)| b);
         return Ok((
             bytes,
             vec![format!(
                 "Scaled {src_w}x{src_h} -> {bw}x{bh} to stay above quality floor {q_floor}."
             )],
-            exif_ok,
         ));
     }
 
     // Extreme tiny target fallback: 20% scale at quality 25.
     let tiny = resize_image(img, src_dims.scale_by(0.20, false))?;
-    let (bytes, exif_ok) = encode_jpeg_once(&tiny, 25, meta)?;
-    Ok((bytes, Vec::new(), exif_ok))
+    Ok((encode_jpeg_once(&tiny, 25, meta)?, Vec::new()))
 }
 
 fn binary_search_jpeg_quality(
@@ -413,19 +413,19 @@ fn binary_search_jpeg_quality(
     q_min: u8,
     q_max: u8,
     cancel: &CancelToken,
-) -> Result<Option<(Vec<u8>, u8, bool)>> {
+) -> Result<Option<(Vec<u8>, u8)>> {
     let mut lo = q_min;
     let mut hi = q_max;
-    let mut best: Option<(Vec<u8>, u8, bool)> = None;
+    let mut best: Option<(Vec<u8>, u8)> = None;
 
     while lo <= hi {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("operation cancelled");
         }
         let mid = lo + (hi - lo) / 2;
-        let (data, exif_ok) = encode_jpeg_once(img, mid, meta)?;
+        let data = encode_jpeg_once(img, mid, meta)?;
         if data.len() as u64 <= target_bytes {
-            best = Some((data, mid, exif_ok));
+            best = Some((data, mid));
             if mid == q_max {
                 break;
             }
@@ -847,34 +847,28 @@ fn encode_png_auto_format(
     plan: &ImagePlan,
     output_path: &Path,
     cancel: &CancelToken,
-) -> Result<(Vec<u8>, PathBuf, Vec<String>, bool)> {
+) -> Result<(Vec<u8>, PathBuf, Vec<String>)> {
     // 1. Try pure lossless PNG first.
     let lossless_png = encode_png_lossless_best(img, is_opaque, meta)?;
     if lossless_png.len() as u64 <= target_bytes {
-        return Ok((
-            lossless_png,
-            output_path.to_path_buf(),
-            Vec::new(),
-            meta.exif.is_some(),
-        ));
+        let mut notes = Vec::new();
+        push_exif_note(&mut notes, meta, true, "PNG");
+        return Ok((lossless_png, output_path.to_path_buf(), notes));
     }
 
     // 2. Try pure-Rust lossless WebP (keeps alpha, ICC, and EXIF directly).
-    if let Ok((lossless_webp, exif_ok)) = encode_lossless_webp_in_process(img, meta)
+    if let Ok(lossless_webp) = encode_lossless_webp_in_process(img, meta)
         && lossless_webp.len() as u64 <= target_bytes
     {
-        let webp_path = output_path.with_extension("webp");
-        return Ok((
-            lossless_webp,
-            webp_path,
-            vec!["Auto-format: switched to lossless WebP to fit at full resolution.".to_owned()],
-            exif_ok,
-        ));
+        let mut notes =
+            vec!["Auto-format: switched to lossless WebP to fit at full resolution.".to_owned()];
+        push_exif_note(&mut notes, meta, true, "WEBP");
+        return Ok((lossless_webp, output_path.with_extension("webp"), notes));
     }
 
     // 3. For opaque images, try full-res progressive JPEG before quantizing/downscaling PNG.
     if is_opaque
-        && let Some((jpg_bytes, q, exif_ok)) = binary_search_jpeg_quality(
+        && let Some((jpg_bytes, q)) = binary_search_jpeg_quality(
             img,
             meta,
             target_bytes,
@@ -883,36 +877,30 @@ fn encode_png_auto_format(
             cancel,
         )?
     {
-        let jpg_path = output_path.with_extension("jpg");
-        return Ok((
-            jpg_bytes,
-            jpg_path,
-            vec![format!(
-                "Auto-format: switched opaque PNG to progressive JPEG (q={q}) to fit at full resolution."
-            )],
-            exif_ok,
-        ));
+        let mut notes = vec![format!(
+            "Auto-format: switched opaque PNG to progressive JPEG (q={q}) to fit at full resolution."
+        )];
+        let fits = meta.exif.is_some_and(|e| e.len() <= JPEG_MAX_EXIF_BYTES);
+        push_exif_note(&mut notes, meta, fits, "JPG");
+        return Ok((jpg_bytes, output_path.with_extension("jpg"), notes));
     }
 
     // 4. Fall back to standard PNG ladder.
-    let (bytes, notes) = encode_png_budget(img, is_opaque, meta, Some(target_bytes), plan, cancel)?;
-    Ok((bytes, output_path.to_path_buf(), notes, meta.exif.is_some()))
+    let (bytes, mut notes) =
+        encode_png_budget(img, is_opaque, meta, Some(target_bytes), plan, cancel)?;
+    push_exif_note(&mut notes, meta, true, "PNG");
+    Ok((bytes, output_path.to_path_buf(), notes))
 }
 
-fn encode_lossless_webp_in_process(
-    img: &DynamicImage,
-    meta: ImageMeta<'_>,
-) -> Result<(Vec<u8>, bool)> {
+fn encode_lossless_webp_in_process(img: &DynamicImage, meta: ImageMeta<'_>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = WebPEncoder::new_lossless(&mut out);
     if let Some(icc) = meta.icc {
         let _ = encoder.set_icc_profile(icc.to_vec());
     }
-    let exif_embedded = if let Some(exif) = meta.exif {
-        encoder.set_exif_metadata(exif.to_vec()).is_ok()
-    } else {
-        false
-    };
+    if let Some(exif) = meta.exif {
+        let _ = encoder.set_exif_metadata(exif.to_vec());
+    }
     if img.color().has_alpha() {
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
@@ -926,7 +914,7 @@ fn encode_lossless_webp_in_process(
             .write_image(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
             .context("encode lossless RGB WebP")?;
     }
-    Ok((out, exif_embedded))
+    Ok(out)
 }
 
 fn encode_webp_budget(
@@ -935,30 +923,28 @@ fn encode_webp_budget(
     target: Option<u64>,
     plan: &ImagePlan,
     cancel: &CancelToken,
-) -> Result<(Vec<u8>, Vec<String>, bool)> {
+) -> Result<(Vec<u8>, Vec<String>)> {
     let Some(target_bytes) = target else {
-        return Ok((
-            encode_still_via_ffmpeg(img, "libwebp", 82, "webp")?,
-            Vec::new(),
-            false,
-        ));
+        let mut notes = Vec::new();
+        push_exif_note(&mut notes, meta, false, "WEBP");
+        return Ok((encode_still_via_ffmpeg(img, "libwebp", 82, "webp")?, notes));
     };
 
-    if let Ok((lossless, exif_ok)) = encode_lossless_webp_in_process(img, meta)
+    if let Ok(lossless) = encode_lossless_webp_in_process(img, meta)
         && lossless.len() as u64 <= target_bytes
     {
-        return Ok((
-            lossless,
-            vec!["Encoded as lossless WebP within budget.".to_owned()],
-            exif_ok,
-        ));
+        let mut notes = vec!["Encoded as lossless WebP within budget.".to_owned()];
+        push_exif_note(&mut notes, meta, true, "WEBP");
+        return Ok((lossless, notes));
     }
 
     let q_floor = plan.quality_floor.clamp(10, 95);
     if let Some(bytes) =
         binary_search_ffmpeg_still(img, "libwebp", "webp", target_bytes, q_floor, 95, cancel)?
     {
-        return Ok((bytes, Vec::new(), false));
+        let mut notes = Vec::new();
+        push_exif_note(&mut notes, meta, false, "WEBP");
+        return Ok((bytes, notes));
     }
 
     if plan.pinned_dimensions.is_none() {
@@ -978,24 +964,20 @@ fn encode_webp_budget(
                 95,
                 cancel,
             )? {
-                return Ok((
-                    bytes,
-                    vec![format!(
-                        "Scaled WebP {w}x{h} -> {}x{} to stay above quality floor {q_floor}.",
-                        scaled.width(),
-                        scaled.height()
-                    )],
-                    false,
-                ));
+                let mut notes = vec![format!(
+                    "Scaled WebP {w}x{h} -> {}x{} to stay above quality floor {q_floor}.",
+                    scaled.width(),
+                    scaled.height()
+                )];
+                push_exif_note(&mut notes, meta, false, "WEBP");
+                return Ok((bytes, notes));
             }
         }
     }
 
-    Ok((
-        encode_still_via_ffmpeg(img, "libwebp", 20, "webp")?,
-        Vec::new(),
-        false,
-    ))
+    let mut notes = Vec::new();
+    push_exif_note(&mut notes, meta, false, "WEBP");
+    Ok((encode_still_via_ffmpeg(img, "libwebp", 20, "webp")?, notes))
 }
 
 fn encode_avif_via_ffmpeg(
@@ -1146,19 +1128,12 @@ where
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| plan.extension.clone());
 
-    if !matches!(ext.as_str(), "webp" | "gif" | "png" | "apng") {
-        bail!(
-            "animated image cannot be saved as .{ext} without dropping frames (use .gif, .webp, or .png)"
-        );
-    }
-
     let scale_steps: &[f64] = if plan.pinned_dimensions.is_some() {
         &[1.0]
     } else {
         &[1.0, 0.80, 0.65, 0.50, 0.35]
     };
 
-    let staged_out = staging.ffmpeg_staged_path()?;
     for &scale in scale_steps {
         let target_dims = if let Some(p) = plan.pinned_dimensions {
             p
@@ -1213,9 +1188,11 @@ where
                     "apng".to_owned(),
                 ]);
             }
-            _ => unreachable!("checked above"),
+            _ => bail!(
+                "animated image cannot be saved as .{ext} without dropping frames (use .gif, .webp, or .png)"
+            ),
         }
-        args.push(staged_out.to_string_lossy().into_owned());
+        args.push(staging.path().to_string_lossy().into_owned());
 
         run_ffmpeg_with_progress(
             &args,
@@ -1227,7 +1204,7 @@ where
         )?;
         let out_bytes = staging.staged_len()?;
         if plan.target_size.is_none_or(|t| out_bytes <= t.as_u64()) {
-            staging.publish(overwrite, None, Some(cancel))?;
+            staging.publish(overwrite, Some(cancel))?;
             return Ok(EncodeOutcome {
                 output_path: output_path.to_path_buf(),
                 input_bytes: probe.file_size(),

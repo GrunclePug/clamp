@@ -312,86 +312,31 @@ fn keep_metadata_preserves_normalized_exif_on_jpeg_and_png() {
 }
 
 #[test]
-fn lossless_webp_preserves_exif_and_oversized_jpeg_exif_reports_loss() {
+fn lossless_webp_preserves_exif() {
     let dir = TempDir::new().unwrap();
-    let png_path = dir.path().join("with_big_exif.png");
-    let img = make_noisy_rgba(128, 128, false);
-
-    // Build a valid TIFF EXIF payload exceeding JPEG's 64 KiB APP1 limit (~70 KiB).
-    let mut big_exif = vec![
-        b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // LE TIFF header -> IFD0 at 8
-        0x01, 0x00, // 1 entry
-        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
-        0x00, // Orientation=1
-        0x00, 0x00, 0x00, 0x00, // next IFD = 0
-    ];
-    big_exif.resize(70_000, 0x20);
-
-    {
-        let mut info = png::Info::with_size(128, 128);
-        info.color_type = png::ColorType::Rgba;
-        info.bit_depth = png::BitDepth::Eight;
-        info.exif_metadata = Some(std::borrow::Cow::Borrowed(&big_exif));
-        let f = File::create(&png_path).unwrap();
-        let enc = png::Encoder::with_info(f, info).unwrap();
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(img.as_raw()).unwrap();
-    }
-
-    let probe = probe_path(&png_path).unwrap();
-    let cfg = Config::default();
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    // 1. Converting PNG with >64KiB EXIF to JPEG must NOT falsely claim EXIF was preserved.
-    let jpg_out = dir.path().join("out.jpg");
-    let jpg_req = CompressRequest {
-        image_format: Some(ImageFormat::Jpg),
-        keep_metadata: true,
-        force: true,
-        ..Default::default()
-    };
-    let jpg_plan = plan_media(&probe, &jpg_req, &cfg, None, None).unwrap();
-    let jpg_outcome =
-        execute_image_plan(&probe, &jpg_plan, &jpg_out, false, &cancel, |_| {}).unwrap();
-    assert!(
-        !jpg_outcome
-            .notes
-            .iter()
-            .any(|n| n.contains("EXIF metadata preserved")),
-        "oversized EXIF must not be reported as preserved in JPEG: {:?}",
-        jpg_outcome.notes
-    );
-    assert!(
-        jpg_outcome
-            .notes
-            .iter()
-            .any(|n| n.contains("could not be preserved")),
-        "expected honest EXIF loss note for JPEG: {:?}",
-        jpg_outcome.notes
-    );
-
-    // 2. Lossless WebP with normal EXIF preserves EXIF directly.
     let small_jpg = dir.path().join("small_exif.jpg");
     write_exif_rotated_jpeg(&small_jpg, 120, 80);
-    let small_probe = probe_path(&small_jpg).unwrap();
+
+    let probe = probe_path(&small_jpg).unwrap();
+    let cfg = Config::default();
+    let cancel = Arc::new(AtomicBool::new(false));
     let webp_out = dir.path().join("kept.webp");
-    let webp_req = CompressRequest {
+    let req = CompressRequest {
         target_size: Some(Bytes::parse("500KB").unwrap()),
         image_format: Some(ImageFormat::Webp),
         keep_metadata: true,
         force: true,
         ..Default::default()
     };
-    let webp_plan = plan_media(&small_probe, &webp_req, &cfg, None, None).unwrap();
-    let webp_outcome =
-        execute_image_plan(&small_probe, &webp_plan, &webp_out, false, &cancel, |_| {}).unwrap();
+    let plan = plan_media(&probe, &req, &cfg, None, None).unwrap();
+    let outcome = execute_image_plan(&probe, &plan, &webp_out, false, &cancel, |_| {}).unwrap();
     assert!(
-        webp_outcome
+        outcome
             .notes
             .iter()
             .any(|n| n.contains("EXIF metadata preserved")),
         "lossless WebP should preserve EXIF: {:?}",
-        webp_outcome.notes
+        outcome.notes
     );
     let mut dec = ImageReader::open(&webp_out)
         .unwrap()
@@ -400,33 +345,4 @@ fn lossless_webp_preserves_exif_and_oversized_jpeg_exif_reports_loss() {
         .into_decoder()
         .unwrap();
     assert!(dec.exif_metadata().unwrap().is_some());
-
-    // 3. New static image written with overwrite=true must inherit umask-derived permissions (not 0600).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let baseline = dir.path().join("umask_probe.tmp");
-        std::fs::write(&baseline, b"x").unwrap();
-        let expected_mode = std::fs::metadata(&baseline).unwrap().permissions().mode() & 0o777;
-
-        let new_with_overwrite = dir.path().join("new_overwrite.webp");
-        execute_image_plan(
-            &small_probe,
-            &webp_plan,
-            &new_with_overwrite,
-            true,
-            &cancel,
-            |_| {},
-        )
-        .unwrap();
-        let actual_mode = std::fs::metadata(&new_with_overwrite)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            actual_mode, expected_mode,
-            "new static image with --overwrite should get umask-derived mode {expected_mode:o}, got {actual_mode:o}"
-        );
-    }
 }

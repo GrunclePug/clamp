@@ -1,12 +1,8 @@
 //! Pure-Rust `.zip` and `.tar.gz`/`.tgz` archiving and extraction using unified `zlib-rs`.
 
 use std::collections::HashSet;
-#[cfg(unix)]
-use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-#[cfg(unix)]
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -14,19 +10,11 @@ use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-#[cfg(unix)]
-use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, fchmod, linkat, mkdirat, openat, renameat, statat, unlinkat,
-};
-#[cfg(target_os = "linux")]
-use rustix::fs::{RenameFlags, renameat_with};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::config::ArchiveFormat;
 use crate::ffmpeg::{CancelToken, StagingOutput};
-#[cfg(unix)]
-use crate::ffmpeg::{create_verified_stage_dir, dir_traverse_oflags, open_dir_nofollow_from_root};
 use crate::units::Bytes;
 
 /// Progress update emitted during archive pack or extract operations.
@@ -268,7 +256,7 @@ where
     let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
 
     let staging = StagingOutput::new(output_path)?;
-    let file = staging.create_file(false)?;
+    let file = staging.create_file()?;
 
     let mut bytes_done = 0_u64;
     match format {
@@ -363,7 +351,7 @@ where
     }
 
     let out_bytes = staging.staged_len()?;
-    staging.publish(overwrite, None, Some(cancel))?;
+    staging.publish(overwrite, Some(cancel))?;
 
     Ok(PackOutcome {
         output_path: output_path.to_path_buf(),
@@ -508,10 +496,6 @@ where
         .with_context(|| format!("create destination directory {}", dest_dir.display()))?;
     let canon_dest = fs::canonicalize(dest_dir)
         .with_context(|| format!("canonicalize destination {}", dest_dir.display()))?;
-    // Acquire root_fd via a component-by-component no-follow walk anchored at `/` so a symlink
-    // substituted between canonicalize and open cannot redirect extraction writes.
-    #[cfg(unix)]
-    let root_fd = open_dir_nofollow_from_root(&canon_dest)?;
 
     let mut files_extracted = 0_usize;
     let mut bytes_written = 0_u64;
@@ -538,24 +522,10 @@ where
                 })?;
 
                 if entry.is_dir() {
-                    #[cfg(unix)]
-                    let _ = open_subdir_nofollow(root_fd.as_fd(), &rel, true)?;
-                    #[cfg(not(unix))]
                     create_dir_within_dest(&canon_dest, &rel)?;
                     continue;
                 }
-                #[cfg(unix)]
-                let written = extract_file_under_root(
-                    root_fd.as_fd(),
-                    &canon_dest,
-                    &rel,
-                    &mut entry,
-                    limit.saturating_sub(bytes_written),
-                    overwrite,
-                    cancel,
-                )?;
-                #[cfg(not(unix))]
-                let written = extract_file_non_unix(
+                let written = extract_file_bounded(
                     &canon_dest,
                     &rel,
                     &mut entry,
@@ -602,24 +572,10 @@ where
                     .with_context(|| format!("unsafe path traversal entry {raw_name:?} blocked"))?;
 
                 if kind.is_dir() {
-                    #[cfg(unix)]
-                    let _ = open_subdir_nofollow(root_fd.as_fd(), &rel, true)?;
-                    #[cfg(not(unix))]
                     create_dir_within_dest(&canon_dest, &rel)?;
                     continue;
                 }
-                #[cfg(unix)]
-                let written = extract_file_under_root(
-                    root_fd.as_fd(),
-                    &canon_dest,
-                    &rel,
-                    &mut entry,
-                    limit.saturating_sub(bytes_written),
-                    overwrite,
-                    cancel,
-                )?;
-                #[cfg(not(unix))]
-                let written = extract_file_non_unix(
+                let written = extract_file_bounded(
                     &canon_dest,
                     &rel,
                     &mut entry,
@@ -647,306 +603,8 @@ where
     })
 }
 
-#[cfg(unix)]
-struct ExtractStageGuard<'a> {
-    parent_fd: BorrowedFd<'a>,
-    stage_dir_name: String,
-    stage_fd: OwnedFd,
-    entry_name: &'static str,
-}
-
-#[cfg(unix)]
-impl Drop for ExtractStageGuard<'_> {
-    fn drop(&mut self) {
-        let _ = unlinkat(self.stage_fd.as_fd(), self.entry_name, AtFlags::empty());
-        let _ = unlinkat(self.parent_fd, &self.stage_dir_name, AtFlags::REMOVEDIR);
-    }
-}
-
-/// Walk `rel` component-by-component starting from `root_fd` using `O_DIRECTORY | O_NOFOLLOW`
-/// (plus `O_PATH` on Linux), creating missing intermediate directories via `mkdirat` when `create` is true.
-#[cfg(unix)]
-fn open_subdir_nofollow(root_fd: BorrowedFd<'_>, rel: &Path, create: bool) -> Result<OwnedFd> {
-    let flags = dir_traverse_oflags();
-    let mut current = openat(root_fd, ".", flags, Mode::empty())
-        .map_err(io::Error::from)
-        .context("duplicate extraction root fd")?;
-
-    for comp in rel.components() {
-        let Component::Normal(seg) = comp else {
-            bail!("unsafe path component in archive entry {}", rel.display());
-        };
-        let next = match openat(current.as_fd(), seg, flags, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) if create => {
-                match mkdirat(current.as_fd(), seg, Mode::from_raw_mode(0o777)) {
-                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                    Err(e) => {
-                        return Err(io::Error::from(e)).with_context(|| {
-                            format!(
-                                "create directory component {} in {}",
-                                seg.to_string_lossy(),
-                                rel.display()
-                            )
-                        });
-                    }
-                }
-                openat(current.as_fd(), seg, flags, Mode::empty()).map_err(|e| match e {
-                    rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => anyhow::anyhow!(
-                        "refusing to extract through symlink or non-directory component {:?} in {}",
-                        seg.to_string_lossy(),
-                        rel.display()
-                    ),
-                    other => anyhow::Error::new(io::Error::from(other)).context(format!(
-                        "open directory component {:?}",
-                        seg.to_string_lossy()
-                    )),
-                })?
-            }
-            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-                bail!(
-                    "refusing to extract through symlink or non-directory component {:?} in {}",
-                    seg.to_string_lossy(),
-                    rel.display()
-                );
-            }
-            Err(e) => {
-                return Err(io::Error::from(e)).with_context(|| {
-                    format!(
-                        "open directory component {:?} in {}",
-                        seg.to_string_lossy(),
-                        rel.display()
-                    )
-                });
-            }
-        };
-        current = next;
-    }
-    Ok(current)
-}
-
-#[cfg(unix)]
-fn extract_file_under_root<R: Read>(
-    root_fd: BorrowedFd<'_>,
-    canon_dest: &Path,
-    rel: &Path,
-    reader: &mut R,
-    remaining_limit: u64,
-    overwrite: bool,
-    cancel: &CancelToken,
-) -> Result<u64> {
-    let file_name = rel
-        .file_name()
-        .with_context(|| format!("archive file entry {} has no file name", rel.display()))?;
-    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
-    let parent_fd = open_subdir_nofollow(root_fd, parent_rel, true)?;
-    let display_path = canon_dest.join(rel);
-    copy_bounded_under_dirfd(
-        parent_fd.as_fd(),
-        file_name,
-        &display_path,
-        reader,
-        remaining_limit,
-        overwrite,
-        cancel,
-    )
-}
-
-#[cfg(unix)]
-fn copy_bounded_under_dirfd<R: Read>(
-    parent_fd: BorrowedFd<'_>,
-    file_name: &OsStr,
-    display_path: &Path,
-    reader: &mut R,
-    remaining_limit: u64,
-    overwrite: bool,
-    cancel: &CancelToken,
-) -> Result<u64> {
-    let existing_mode = match statat(parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => match FileType::from_raw_mode(st.st_mode) {
-            FileType::Symlink => {
-                bail!(
-                    "refusing to write through existing symlink {}",
-                    display_path.display()
-                );
-            }
-            FileType::Directory => {
-                bail!(
-                    "destination {} is an existing directory",
-                    display_path.display()
-                );
-            }
-            ft => {
-                if !overwrite {
-                    bail!(
-                        "destination file {} already exists (pass --overwrite to replace)",
-                        display_path.display()
-                    );
-                }
-                (ft == FileType::RegularFile).then(|| Mode::from_raw_mode(st.st_mode & 0o777))
-            }
-        },
-        Err(rustix::io::Errno::NOENT) => None,
-        Err(e) => {
-            return Err(io::Error::from(e))
-                .with_context(|| format!("stat destination {}", display_path.display()));
-        }
-    };
-
-    // Stage inside a verified private 0700 directory under `parent_fd` so contents are never
-    // exposed during extraction even if another process concurrently creates a private destination.
-    let parent_label = display_path.parent().unwrap_or(display_path);
-    let (stage_dir_name, stage_fd, _) = create_verified_stage_dir(parent_fd, parent_label)?;
-    let stage = ExtractStageGuard {
-        parent_fd,
-        stage_dir_name,
-        stage_fd,
-        entry_name: "entry",
-    };
-    let tmp_fd = openat(
-        stage.stage_fd.as_fd(),
-        stage.entry_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o666),
-    )
-    .map_err(io::Error::from)
-    .with_context(|| {
-        format!(
-            "create staged extraction file for {}",
-            display_path.display()
-        )
-    })?;
-
-    let mut tmp_file = File::from(tmp_fd);
-    let mut total = 0_u64;
-    {
-        let mut out = BufWriter::new(&mut tmp_file);
-        let mut buf = [0_u8; 64 * 1024];
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("operation cancelled");
-            }
-            let n = reader.read(&mut buf).context("read archive entry stream")?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > remaining_limit {
-                bail!(
-                    "archive extraction exceeded maximum unpacked size limit (possible zip bomb)"
-                );
-            }
-            out.write_all(&buf[..n])
-                .with_context(|| format!("write temp for {}", display_path.display()))?;
-        }
-        out.flush().map_err(|e| {
-            io::Error::new(e.kind(), format!("flush {}: {e}", display_path.display()))
-        })?;
-    }
-
-    // Re-verify destination under parent_fd is not a symlink and refresh ordinary permissions
-    // right before atomic publish.
-    let final_existing_mode = match statat(parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => match FileType::from_raw_mode(st.st_mode) {
-            FileType::Symlink => {
-                bail!(
-                    "refusing to write through existing symlink {}",
-                    display_path.display()
-                );
-            }
-            FileType::Directory => {
-                bail!(
-                    "destination {} is an existing directory",
-                    display_path.display()
-                );
-            }
-            FileType::RegularFile => Some(Mode::from_raw_mode(st.st_mode & 0o777)),
-            _ => None,
-        },
-        Err(rustix::io::Errno::NOENT) => None,
-        Err(e) => {
-            return Err(io::Error::from(e))
-                .with_context(|| format!("stat destination {}", display_path.display()));
-        }
-    };
-
-    // Preserve ordinary destination permissions via the owned file handle when overwriting.
-    if overwrite && let Some(mode) = final_existing_mode.or(existing_mode) {
-        fchmod(&tmp_file, mode)
-            .map_err(io::Error::from)
-            .with_context(|| format!("preserve permissions for {}", display_path.display()))?;
-    }
-    drop(tmp_file);
-
-    // Check cancellation after all preflight/fchmod calls, immediately before rename/link.
-    if cancel.load(Ordering::Relaxed) {
-        bail!("operation cancelled");
-    }
-
-    if overwrite {
-        renameat(
-            stage.stage_fd.as_fd(),
-            stage.entry_name,
-            parent_fd,
-            file_name,
-        )
-        .map_err(io::Error::from)
-        .with_context(|| format!("publish extracted file {}", display_path.display()))?;
-        return Ok(total);
-    }
-
-    #[cfg(target_os = "linux")]
-    match renameat_with(
-        stage.stage_fd.as_fd(),
-        stage.entry_name,
-        parent_fd,
-        file_name,
-        RenameFlags::NOREPLACE,
-    ) {
-        Ok(()) => return Ok(total),
-        Err(rustix::io::Errno::EXIST) => {
-            bail!(
-                "destination file {} already exists (pass --overwrite to replace)",
-                display_path.display()
-            );
-        }
-        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
-            // Fall through to linkat + unlinkat below.
-        }
-        Err(e) => {
-            return Err(io::Error::from(e))
-                .with_context(|| format!("publish extracted file {}", display_path.display()));
-        }
-    }
-
-    // Recheck cancellation immediately before fallback linkat.
-    if cancel.load(Ordering::Relaxed) {
-        bail!("operation cancelled");
-    }
-
-    match linkat(
-        stage.stage_fd.as_fd(),
-        stage.entry_name,
-        parent_fd,
-        file_name,
-        AtFlags::empty(),
-    ) {
-        Ok(()) => {
-            let _ = unlinkat(stage.stage_fd.as_fd(), stage.entry_name, AtFlags::empty());
-            Ok(total)
-        }
-        Err(rustix::io::Errno::EXIST) => {
-            bail!(
-                "destination file {} already exists (pass --overwrite to replace)",
-                display_path.display()
-            );
-        }
-        Err(e) => Err(io::Error::from(e))
-            .with_context(|| format!("publish extracted file {}", display_path.display())),
-    }
-}
-
-#[cfg(not(unix))]
+/// Walk `rel` component-by-component starting from `canon_dest`, rejecting any symlink or
+/// non-directory ancestor at any depth and creating missing subdirectories.
 fn create_dir_within_dest(canon_dest: &Path, rel: &Path) -> Result<()> {
     let mut cur = canon_dest.to_path_buf();
     for comp in rel.components() {
@@ -954,22 +612,28 @@ fn create_dir_within_dest(canon_dest: &Path, rel: &Path) -> Result<()> {
             bail!("unsafe path component in archive entry {}", rel.display());
         };
         cur.push(seg);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                bail!(
-                    "refusing to extract through symlink or non-directory {}",
-                    cur.display()
-                );
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    bail!(
+                        "refusing to extract through symlink or non-directory {}",
+                        cur.display()
+                    );
+                }
             }
-        } else {
-            fs::create_dir(&cur)?;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .with_context(|| format!("create directory {}", cur.display()))?;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("stat {}", cur.display()));
+            }
         }
     }
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn extract_file_non_unix<R: Read>(
+fn extract_file_bounded<R: Read>(
     canon_dest: &Path,
     rel: &Path,
     reader: &mut R,
@@ -990,6 +654,12 @@ fn extract_file_non_unix<R: Read>(
                 dest_path.display()
             );
         }
+        if meta.file_type().is_dir() {
+            bail!(
+                "destination {} is an existing directory",
+                dest_path.display()
+            );
+        }
         if !overwrite {
             bail!(
                 "destination file {} already exists (pass --overwrite to replace)",
@@ -997,17 +667,18 @@ fn extract_file_non_unix<R: Read>(
             );
         }
     }
-    let parent = dest_path.parent().unwrap_or(canon_dest);
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+
+    let staging = StagingOutput::new(&dest_path)?;
     let mut total = 0_u64;
     {
-        let mut out = BufWriter::new(tmp.as_file_mut());
+        let mut tmp_file = staging.create_file()?;
+        let mut out = BufWriter::new(&mut tmp_file);
         let mut buf = [0_u8; 64 * 1024];
         loop {
             if cancel.load(Ordering::Relaxed) {
                 bail!("operation cancelled");
             }
-            let n = reader.read(&mut buf)?;
+            let n = reader.read(&mut buf).context("read archive entry stream")?;
             if n == 0 {
                 break;
             }
@@ -1017,17 +688,12 @@ fn extract_file_non_unix<R: Read>(
                     "archive extraction exceeded maximum unpacked size limit (possible zip bomb)"
                 );
             }
-            out.write_all(&buf[..n])?;
+            out.write_all(&buf[..n])
+                .with_context(|| format!("write temp for {}", dest_path.display()))?;
         }
-        out.flush()?;
+        out.flush()
+            .with_context(|| format!("flush {}", dest_path.display()))?;
     }
-    if cancel.load(Ordering::Relaxed) {
-        bail!("operation cancelled");
-    }
-    if overwrite {
-        tmp.persist(&dest_path).map_err(|e| e.error)?;
-    } else {
-        tmp.persist_noclobber(&dest_path).map_err(|e| e.error)?;
-    }
+    staging.publish(overwrite, Some(cancel))?;
     Ok(total)
 }

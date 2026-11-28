@@ -215,10 +215,6 @@ pub struct StreamCopyPlan {
     pub video_stream_index: Option<usize>,
     /// Selected audio stream index (`0:<idx>`), if present.
     pub audio_stream_index: Option<usize>,
-    /// Probed video codec name (`h264`, `theora`, `vp9`, ...), if present.
-    pub video_codec_name: Option<String>,
-    /// Probed audio codec name (`aac`, `opus`, `vorbis`, ...), if present.
-    pub audio_codec_name: Option<String>,
     /// Trim start.
     pub start: Seconds,
     /// Trim end.
@@ -453,7 +449,12 @@ fn resolve_video_container(video: VideoCodec, audio: Option<AudioCodec>) -> &'st
     }
 }
 
-/// Validate that an explicit output path extension is compatible with the FFmpeg muxer and codecs.
+const NON_VIDEO_EXTENSIONS: &[&str] = &[
+    "wav", "mp3", "m4a", "flac", "aac", "opus", "oga", "ogg", "png", "apng", "jpg", "jpeg", "webp",
+    "gif", "avif", "bmp",
+];
+
+/// Validate that an explicit output path extension is compatible with the planned media & codecs.
 pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result<(), PlanError> {
     let Some(ext) = output_path
         .extension()
@@ -464,7 +465,6 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
     };
     match plan {
         MediaPlan::Video(p) => match ext.as_str() {
-            "mp4" | "m4v" | "mkv" => {}
             "mov" => {
                 if !matches!(p.codec, VideoCodec::H264 | VideoCodec::Hevc) {
                     return Err(PlanError::IncompatibleContainer {
@@ -497,27 +497,24 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
                     });
                 }
             }
-            _ => {
+            other if NON_VIDEO_EXTENSIONS.contains(&other) => {
                 return Err(PlanError::IncompatibleContainer {
                     detail: format!("{} video", p.codec.label()),
                     container: ext,
                 });
             }
+            _ => {}
         },
         MediaPlan::Audio(p) => {
             let compatible = match p.codec {
-                AudioCodec::Aac => {
-                    matches!(
-                        ext.as_str(),
-                        "m4a" | "mp4" | "mov" | "aac" | "mkv" | "mka" | "ts"
-                    )
-                }
-                AudioCodec::Opus => {
-                    matches!(
-                        ext.as_str(),
-                        "opus" | "ogg" | "oga" | "webm" | "mka" | "mkv" | "mp4"
-                    )
-                }
+                AudioCodec::Aac => matches!(
+                    ext.as_str(),
+                    "m4a" | "mp4" | "mov" | "aac" | "mkv" | "mka" | "ts"
+                ),
+                AudioCodec::Opus => matches!(
+                    ext.as_str(),
+                    "opus" | "ogg" | "oga" | "webm" | "mka" | "mkv" | "mp4"
+                ),
                 AudioCodec::Mp3 => matches!(ext.as_str(), "mp3" | "mkv" | "mka" | "mp4" | "mov"),
             };
             if !compatible {
@@ -528,99 +525,14 @@ pub fn validate_output_container(plan: &MediaPlan, output_path: &Path) -> Result
             }
         }
         MediaPlan::StreamCopy(p) => {
-            let vcodec = p.video_codec_name.as_deref();
-            let acodec = p.audio_codec_name.as_deref();
             if p.video_stream_index.is_some()
-                && matches!(
-                    ext.as_str(),
-                    "wav"
-                        | "mp3"
-                        | "m4a"
-                        | "flac"
-                        | "aac"
-                        | "opus"
-                        | "oga"
-                        | "png"
-                        | "apng"
-                        | "jpg"
-                        | "jpeg"
-                        | "webp"
-                        | "gif"
-                        | "avif"
-                        | "bmp"
-                )
+                && ext != "ogg"
+                && NON_VIDEO_EXTENSIONS.contains(&ext.as_str())
             {
                 return Err(PlanError::IncompatibleContainer {
                     detail: "video stream copy".to_owned(),
                     container: ext,
                 });
-            }
-            match ext.as_str() {
-                "webm" => {
-                    if let Some(vc) = vcodec
-                        && !matches!(vc, "vp8" | "vp9" | "av1")
-                    {
-                        return Err(PlanError::IncompatibleContainer {
-                            detail: format!("{vc} video stream copy"),
-                            container: ext,
-                        });
-                    }
-                    if let Some(ac) = acodec
-                        && !matches!(ac, "opus" | "vorbis")
-                    {
-                        return Err(PlanError::IncompatibleContainer {
-                            detail: format!("{ac} audio stream copy"),
-                            container: ext,
-                        });
-                    }
-                }
-                "ogg" | "ogv" => {
-                    if let Some(vc) = vcodec
-                        && !matches!(vc, "theora" | "vp8")
-                    {
-                        return Err(PlanError::IncompatibleContainer {
-                            detail: format!("{vc} video stream copy"),
-                            container: ext,
-                        });
-                    }
-                    if let Some(ac) = acodec
-                        && !matches!(ac, "vorbis" | "opus" | "flac" | "speex")
-                    {
-                        return Err(PlanError::IncompatibleContainer {
-                            detail: format!("{ac} audio stream copy"),
-                            container: ext,
-                        });
-                    }
-                }
-                "mov" => {
-                    if let Some(vc) = vcodec
-                        && matches!(vc, "vp8" | "vp9" | "av1" | "theora")
-                    {
-                        return Err(PlanError::IncompatibleContainer {
-                            detail: format!("{vc} video stream copy"),
-                            container: ext,
-                        });
-                    }
-                    if let Some(ac) = acodec
-                        && matches!(ac, "opus" | "vorbis")
-                    {
-                        return Err(PlanError::IncompatibleContainer {
-                            detail: format!("{ac} audio stream copy"),
-                            container: ext,
-                        });
-                    }
-                }
-                "m4a" => {
-                    if let Some(ac) = acodec
-                        && !matches!(ac, "aac" | "alac" | "ac3")
-                    {
-                        return Err(PlanError::IncompatibleContainer {
-                            detail: format!("{ac} audio stream copy"),
-                            container: ext,
-                        });
-                    }
-                }
-                _ => {}
             }
         }
         MediaPlan::Image(p) if p.is_animated => {
@@ -741,10 +653,6 @@ fn plan_video(
             video_stream_index: Some(vinfo.index),
             audio_stream_index: (!req.no_audio)
                 .then(|| probe.audio.as_ref().map(|a| a.index))
-                .flatten(),
-            video_codec_name: Some(vinfo.codec_name.clone()),
-            audio_codec_name: (!req.no_audio)
-                .then(|| probe.audio.as_ref().map(|a| a.codec_name.clone()))
                 .flatten(),
             start,
             end,
@@ -1115,8 +1023,6 @@ fn plan_audio(
         return Ok(MediaPlan::StreamCopy(StreamCopyPlan {
             video_stream_index: None,
             audio_stream_index: Some(ainfo.index),
-            video_codec_name: None,
-            audio_codec_name: Some(ainfo.codec_name.clone()),
             start,
             end,
             snapped_start: snapped_keyframe,
@@ -1476,7 +1382,6 @@ mod tests {
                 duration_secs: Some(dur),
                 start_time: 0.0,
             }),
-            subtitles: Vec::new(),
             image: None,
         }
     }

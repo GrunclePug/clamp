@@ -27,6 +27,7 @@ use crate::image::execute_image_plan;
 use crate::plan::MediaPlan;
 use crate::preview::{
     DecodedFrame, PlaybackRequest, PreviewEngine, PreviewEvent, TimelineExtractRequest, WakeFn,
+    WakeSender,
 };
 use crate::probe::{MediaKind, probe_path};
 use crate::units::Bytes;
@@ -762,6 +763,11 @@ impl ClampApp {
         }
     }
 
+    fn wake_channel<T>(&self) -> (WakeSender<T>, Receiver<T>) {
+        let (tx, rx) = mpsc::channel();
+        (WakeSender::new(tx, self.wake.clone()), rx)
+    }
+
     fn spawn_dialog<F>(&mut self, f: F)
     where
         F: FnOnce() -> Option<DialogResponse> + Send + 'static,
@@ -769,14 +775,10 @@ impl ClampApp {
         if self.dialog_rx.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = self.wake_channel();
         self.dialog_rx = Some(rx);
-        let wake = self.wake.clone();
         thread::spawn(move || {
-            let _ = tx.send(f());
-            if let Some(cb) = &wake {
-                cb();
-            }
+            tx.send(f());
         });
     }
 
@@ -804,15 +806,9 @@ impl ClampApp {
         let overwrite = self.media.overwrite_output;
         let cancel: CancelToken = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
-        let (tx, rx) = mpsc::channel();
-        let wake = self.wake.clone();
+        let (tx, rx) = self.wake_channel();
 
         thread::spawn(move || {
-            let notify = || {
-                if let Some(cb) = &wake {
-                    cb();
-                }
-            };
             let res = match &plan {
                 MediaPlan::Image(_) => execute_image_plan(
                     &probe,
@@ -821,11 +817,10 @@ impl ClampApp {
                     overwrite,
                     &cancel_worker,
                     |p| {
-                        let _ = tx.send(WorkerEvent::Progress {
+                        tx.send(WorkerEvent::Progress {
                             fraction: p.fraction,
                             label: format!("Optimizing image: {:.0}%", p.fraction * 100.0),
                         });
-                        notify();
                     },
                 ),
                 _ => execute_av_plan(
@@ -836,7 +831,7 @@ impl ClampApp {
                     copy_if_already_fits,
                     &cancel_worker,
                     |p| {
-                        let _ = tx.send(WorkerEvent::Progress {
+                        tx.send(WorkerEvent::Progress {
                             fraction: p.fraction,
                             label: format!(
                                 "Pass {}/{}: {:.0}%",
@@ -845,7 +840,6 @@ impl ClampApp {
                                 p.fraction * 100.0
                             ),
                         });
-                        notify();
                     },
                 ),
             };
@@ -868,8 +862,7 @@ impl ClampApp {
                 )),
                 Err(e) => Err(format!("{e}")),
             };
-            let _ = tx.send(WorkerEvent::Finished(msg));
-            notify();
+            tx.send(WorkerEvent::Finished(msg));
         });
 
         self.running_job = Some(RunningJob {
@@ -888,15 +881,9 @@ impl ClampApp {
         let overwrite = self.pack.overwrite;
         let cancel: CancelToken = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
-        let (tx, rx) = mpsc::channel();
-        let wake = self.wake.clone();
+        let (tx, rx) = self.wake_channel();
 
         thread::spawn(move || {
-            let notify = || {
-                if let Some(cb) = &wake {
-                    cb();
-                }
-            };
             let res = pack_archive(
                 &inputs,
                 &output,
@@ -908,11 +895,10 @@ impl ClampApp {
                     let frac = p
                         .entries_total
                         .map_or(0.5, |t| p.entries_done as f32 / t.max(1) as f32);
-                    let _ = tx.send(WorkerEvent::Progress {
+                    tx.send(WorkerEvent::Progress {
                         fraction: frac,
                         label: format!("Packing {}", p.current_entry),
                     });
-                    notify();
                 },
             );
             let msg = match res {
@@ -924,8 +910,7 @@ impl ClampApp {
                 )),
                 Err(e) => Err(format!("{e}")),
             };
-            let _ = tx.send(WorkerEvent::Finished(msg));
-            notify();
+            tx.send(WorkerEvent::Finished(msg));
         });
 
         self.running_job = Some(RunningJob {
@@ -951,24 +936,17 @@ impl ClampApp {
         let overwrite = self.extract.overwrite;
         let cancel: CancelToken = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
-        let (tx, rx) = mpsc::channel();
-        let wake = self.wake.clone();
+        let (tx, rx) = self.wake_channel();
 
         thread::spawn(move || {
-            let notify = || {
-                if let Some(cb) = &wake {
-                    cb();
-                }
-            };
             let res = extract_archive(&archive, &dest, max_size, overwrite, &cancel_worker, |p| {
                 let frac = p
                     .entries_total
                     .map_or(0.5, |t| p.entries_done as f32 / t.max(1) as f32);
-                let _ = tx.send(WorkerEvent::Progress {
+                tx.send(WorkerEvent::Progress {
                     fraction: frac,
                     label: format!("Extracting {}", p.current_entry),
                 });
-                notify();
             });
             let msg = match res {
                 Ok(out) => Ok(format!(
@@ -979,8 +957,7 @@ impl ClampApp {
                 )),
                 Err(e) => Err(format!("{e}")),
             };
-            let _ = tx.send(WorkerEvent::Finished(msg));
-            notify();
+            tx.send(WorkerEvent::Finished(msg));
         });
 
         self.running_job = Some(RunningJob {

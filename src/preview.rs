@@ -125,12 +125,37 @@ impl PcmRingBuffer {
     }
 }
 
-/// Optional wake callback invoked by background preview threads when new events arrive.
+/// Optional wake callback invoked by background threads when new events arrive.
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
-fn notify_wake(wake: &Option<WakeFn>) {
-    if let Some(w) = wake {
-        w();
+/// Channel sender paired with an optional UI wake callback invoked after each send.
+pub struct WakeSender<T> {
+    tx: Sender<T>,
+    wake: Option<WakeFn>,
+}
+
+impl<T> Clone for WakeSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            wake: self.wake.clone(),
+        }
+    }
+}
+
+impl<T> WakeSender<T> {
+    /// Pair a channel sender with an optional wake callback.
+    pub const fn new(tx: Sender<T>, wake: Option<WakeFn>) -> Self {
+        Self { tx, wake }
+    }
+
+    /// Send a message and wake the UI event loop if a callback is installed.
+    pub fn send(&self, msg: T) {
+        if self.tx.send(msg).is_ok()
+            && let Some(cb) = &self.wake
+        {
+            cb();
+        }
     }
 }
 
@@ -498,13 +523,16 @@ impl PreviewEngine {
         self.file_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    fn wake_tx(&self) -> WakeSender<PreviewEvent> {
+        WakeSender::new(self.tx.clone(), self.wake.clone())
+    }
+
     /// Spawn background extraction for filmstrip thumbnails, waveform peaks, and keyframes.
     pub fn start_timeline_extraction(&self, req: TimelineExtractRequest) {
         if let Some(v_idx) = req.video_stream_index
             && req.duration_secs > 0.0
         {
-            let tx = self.tx.clone();
-            let wake = self.wake.clone();
+            let tx = self.wake_tx();
             let gen_ref = Arc::clone(&self.file_gen);
             let p = req.path.clone();
             let file_gen = req.file_gen;
@@ -521,23 +549,20 @@ impl PreviewEngine {
                     },
                     &gen_ref,
                     &tx,
-                    &wake,
                 );
             });
 
-            let tx_kf = self.tx.clone();
-            let wake_kf = self.wake.clone();
+            let tx_kf = self.wake_tx();
             let gen_kf = Arc::clone(&self.file_gen);
             let p_kf = req.path.clone();
             thread::spawn(move || {
                 if let Ok(kfs) = probe_keyframes(&p_kf, Some(v_idx))
                     && gen_kf.load(Ordering::Acquire) == file_gen
                 {
-                    let _ = tx_kf.send(PreviewEvent::KeyframesReady {
+                    tx_kf.send(PreviewEvent::KeyframesReady {
                         file_gen,
                         keyframes: kfs,
                     });
-                    notify_wake(&wake_kf);
                 }
             });
         }
@@ -545,39 +570,32 @@ impl PreviewEngine {
         if let Some(a_idx) = req.audio_stream_index
             && req.duration_secs > 0.0
         {
-            let tx = self.tx.clone();
-            let wake = self.wake.clone();
+            let tx = self.wake_tx();
             let gen_ref = Arc::clone(&self.file_gen);
             let p = req.path;
             let file_gen = req.file_gen;
             let buckets = req.waveform_buckets;
             thread::spawn(move || {
-                extract_waveform(file_gen, &gen_ref, &p, a_idx, buckets, &tx, &wake);
+                extract_waveform(file_gen, &gen_ref, &p, a_idx, buckets, &tx);
             });
         }
     }
 
     /// Decode a still image on a background thread for the preview canvas.
     pub fn load_still_image(&self, file_gen: u64, path: PathBuf, max_height: u32) {
-        let tx = self.tx.clone();
-        let wake = self.wake.clone();
+        let tx = self.wake_tx();
         let gen_ref = Arc::clone(&self.file_gen);
         thread::spawn(move || match decode_still_preview(&path, max_height) {
-            Ok(frame) => {
-                if gen_ref.load(Ordering::Acquire) == file_gen {
-                    let _ = tx.send(PreviewEvent::StillImageReady { file_gen, frame });
-                    notify_wake(&wake);
-                }
+            Ok(frame) if gen_ref.load(Ordering::Acquire) == file_gen => {
+                tx.send(PreviewEvent::StillImageReady { file_gen, frame });
             }
-            Err(e) => {
-                if gen_ref.load(Ordering::Acquire) == file_gen {
-                    let _ = tx.send(PreviewEvent::Error {
-                        file_gen,
-                        message: format!("preview image load failed: {e}"),
-                    });
-                    notify_wake(&wake);
-                }
+            Err(e) if gen_ref.load(Ordering::Acquire) == file_gen => {
+                tx.send(PreviewEvent::Error {
+                    file_gen,
+                    message: format!("preview image load failed: {e}"),
+                });
             }
+            _ => {}
         });
     }
 
@@ -593,8 +611,7 @@ impl PreviewEngine {
         let my_scrub = self.scrub_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let scrub_ref = Arc::clone(&self.scrub_gen);
         let gen_ref = Arc::clone(&self.file_gen);
-        let tx = self.tx.clone();
-        let wake = self.wake.clone();
+        let tx = self.wake_tx();
 
         thread::spawn(move || {
             if scrub_ref.load(Ordering::Acquire) != my_scrub
@@ -607,8 +624,7 @@ impl PreviewEngine {
                 && scrub_ref.load(Ordering::Acquire) == my_scrub
                 && gen_ref.load(Ordering::Acquire) == file_gen
             {
-                let _ = tx.send(PreviewEvent::ScrubFrameReady { file_gen, frame });
-                notify_wake(&wake);
+                tx.send(PreviewEvent::ScrubFrameReady { file_gen, frame });
             }
         });
     }
@@ -1071,8 +1087,7 @@ struct FilmstripParams<'a> {
 fn extract_filmstrip(
     params: FilmstripParams<'_>,
     gen_ref: &AtomicU64,
-    tx: &Sender<PreviewEvent>,
-    wake: &Option<WakeFn>,
+    tx: &WakeSender<PreviewEvent>,
 ) {
     let n = params.count.clamp(4, 120);
     let thumb_h = 56_u32;
@@ -1123,7 +1138,7 @@ fn extract_filmstrip(
             break;
         }
         let ts = (idx as f64 / n as f64) * params.duration_secs;
-        let _ = tx.send(PreviewEvent::FilmstripThumb {
+        tx.send(PreviewEvent::FilmstripThumb {
             file_gen: params.file_gen,
             index: idx,
             frame: DecodedFrame {
@@ -1133,7 +1148,6 @@ fn extract_filmstrip(
                 rgba: buf,
             },
         });
-        notify_wake(wake);
     }
 }
 
@@ -1143,8 +1157,7 @@ fn extract_waveform(
     path: &Path,
     audio_stream_index: usize,
     bucket_count: usize,
-    tx: &Sender<PreviewEvent>,
-    wake: &Option<WakeFn>,
+    tx: &WakeSender<PreviewEvent>,
 ) {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
@@ -1218,8 +1231,7 @@ fn extract_waveform(
         buckets.push((lo, hi));
     }
 
-    let _ = tx.send(PreviewEvent::WaveformReady { file_gen, buckets });
-    notify_wake(wake);
+    tx.send(PreviewEvent::WaveformReady { file_gen, buckets });
 }
 
 fn decode_single_video_frame(

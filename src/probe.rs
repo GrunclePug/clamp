@@ -101,15 +101,6 @@ pub struct AudioStreamInfo {
     pub start_time: f64,
 }
 
-/// Probed metadata for a subtitle stream.
-#[derive(Debug, Clone, Serialize)]
-pub struct SubtitleStreamInfo {
-    /// FFmpeg container stream index (`0:<index>`).
-    pub index: usize,
-    /// Subtitle codec name (e.g. `subrip`, `ass`, `mov_text`, `webvtt`).
-    pub codec_name: String,
-}
-
 /// Probed metadata for an image file.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImageInfo {
@@ -144,9 +135,6 @@ pub struct ProbeResult {
     pub video: Option<VideoStreamInfo>,
     /// Primary audio stream metadata, if present.
     pub audio: Option<AudioStreamInfo>,
-    /// Subtitle streams present in the container, in stream order.
-    #[serde(default)]
-    pub subtitles: Vec<SubtitleStreamInfo>,
     /// Image metadata, if present.
     pub image: Option<ImageInfo>,
 }
@@ -199,7 +187,6 @@ pub fn probe_path(path: &Path) -> Result<ProbeResult> {
             overall_bitrate: None,
             video: None,
             audio: None,
-            subtitles: Vec::new(),
             image: None,
         });
     }
@@ -243,7 +230,6 @@ fn probe_image(path: &Path, ext: &str, file_size_bytes: u64) -> Result<ProbeResu
             overall_bitrate: None,
             video: None,
             audio: None,
-            subtitles: Vec::new(),
             image: Some(ImageInfo {
                 width: w,
                 height: h,
@@ -296,7 +282,6 @@ fn probe_image(path: &Path, ext: &str, file_size_bytes: u64) -> Result<ProbeResu
         overall_bitrate: None,
         video: None,
         audio: None,
-        subtitles: Vec::new(),
         image: Some(ImageInfo {
             width,
             height,
@@ -463,7 +448,6 @@ fn probe_with_ffprobe(path: &Path, file_size_bytes: u64) -> Result<ProbeResult> 
 
     let mut video: Option<VideoStreamInfo> = None;
     let mut audio: Option<AudioStreamInfo> = None;
-    let mut subtitles: Vec<SubtitleStreamInfo> = Vec::new();
 
     for (pos, stream) in parsed.streams.iter().enumerate() {
         let stream_index = stream.index.unwrap_or(pos);
@@ -566,14 +550,6 @@ fn probe_with_ffprobe(path: &Path, file_size_bytes: u64) -> Result<ProbeResult> 
                     .filter(|v| v.is_finite())
                     .unwrap_or(0.0),
             });
-        } else if ctype == "subtitle" {
-            subtitles.push(SubtitleStreamInfo {
-                index: stream_index,
-                codec_name: stream
-                    .codec_name
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned()),
-            });
         }
     }
 
@@ -594,7 +570,6 @@ fn probe_with_ffprobe(path: &Path, file_size_bytes: u64) -> Result<ProbeResult> 
         overall_bitrate,
         video,
         audio,
-        subtitles,
         image: None,
     })
 }

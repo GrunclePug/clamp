@@ -1,9 +1,6 @@
 //! Video and audio encoding execution with 2-pass VBR, HW backends, proportional retries, and strict size checks.
 
-use std::fs::File;
-use std::io::{BufWriter, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -18,7 +15,7 @@ use crate::plan::{
     AudioPlan, MediaPlan, StreamCopyPlan, VideoPlan, compute_retry_video_bitrate,
     validate_noop_copy_extension, validate_output_container,
 };
-use crate::probe::{ProbeResult, SubtitleStreamInfo};
+use crate::probe::ProbeResult;
 use crate::units::{BitsPerSec, Bytes};
 
 /// Maximum proportional retry attempts if an encode overshoots the target byte budget.
@@ -60,65 +57,18 @@ where
     F: FnMut(ProgressUpdate),
 {
     match plan {
-        MediaPlan::NoOpAlreadyFits {
-            input_size,
-            target_size,
-        } => {
+        MediaPlan::NoOpAlreadyFits { input_size, .. } => {
             if copy_if_already_fits {
                 validate_output_safety(&probe.path, output_path, overwrite)?;
                 validate_noop_copy_extension(&probe.path, output_path)?;
-                let mut src = File::open(&probe.path)
-                    .with_context(|| format!("open {} for copy", probe.path.display()))?;
-                #[cfg(unix)]
-                let src_ordinary_mode = Some(
-                    src.metadata()
-                        .with_context(|| format!("stat {}", probe.path.display()))?
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                );
-                #[cfg(not(unix))]
-                let src_ordinary_mode: Option<u32> = None;
-
-                // Stage privately (0600 inside 0700 dir) and preserve the opened source's
-                // ordinary permission bits when creating a new output.
-                let staging = StagingOutput::new(output_path)?;
-                let mut copied = 0_u64;
-                {
-                    let mut tmp_file = staging.create_file(true)?;
-                    let mut out = BufWriter::new(&mut tmp_file);
-                    let mut buf = [0_u8; 64 * 1024];
-                    loop {
-                        if cancel.load(Ordering::Relaxed) {
-                            bail!("operation cancelled");
-                        }
-                        let n = src
-                            .read(&mut buf)
-                            .with_context(|| format!("read {}", probe.path.display()))?;
-                        if n == 0 {
-                            break;
-                        }
-                        copied = copied.saturating_add(n as u64);
-                        if copied > target_size.as_u64() {
-                            bail!(
-                                "input grew beyond target size {} during copy ({} read); pass --force to re-encode",
-                                target_size.format_detailed(),
-                                Bytes(copied).format_detailed()
-                            );
-                        }
-                        out.write_all(&buf[..n]).with_context(|| {
-                            format!("write staged copy for {}", output_path.display())
-                        })?;
-                    }
-                    out.flush().with_context(|| {
-                        format!("flush staged copy for {}", output_path.display())
-                    })?;
-                    drop(out);
-                    tmp_file.sync_all().with_context(|| {
-                        format!("sync staged copy for {}", output_path.display())
-                    })?;
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("operation cancelled");
                 }
-                staging.publish(overwrite, src_ordinary_mode, Some(cancel))?;
+                let staging = StagingOutput::new(output_path)?;
+                let copied = fs::copy(&probe.path, staging.path()).with_context(|| {
+                    format!("copy {} to {}", probe.path.display(), output_path.display())
+                })?;
+                staging.publish(overwrite, Some(cancel))?;
                 return Ok(EncodeOutcome {
                     output_path: output_path.to_path_buf(),
                     input_bytes: Bytes(copied),
@@ -196,7 +146,14 @@ where
     if let Some(ai) = plan.audio_stream_index {
         args.extend(["-map".to_owned(), format!("0:{ai}")]);
     }
-    push_compatible_subtitle_maps(&mut args, &probe.subtitles, &ext, true);
+    let src_ext = probe
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if src_ext.as_deref() == Some(ext.as_str()) {
+        args.extend(["-map".to_owned(), "0:s?".to_owned()]);
+    }
     args.extend([
         "-c".to_owned(),
         "copy".to_owned(),
@@ -206,8 +163,7 @@ where
     if matches!(ext.as_str(), "mp4" | "m4a" | "mov") {
         args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
     }
-    let staged_out = staging.ffmpeg_staged_path()?;
-    args.push(staged_out.to_string_lossy().into_owned());
+    args.push(staging.path().to_string_lossy().into_owned());
 
     run_ffmpeg_with_progress(&args, plan.duration.as_f64(), 1, 1, cancel, on_progress)?;
 
@@ -222,7 +178,7 @@ where
         );
     }
 
-    staging.publish(overwrite, None, Some(cancel))?;
+    staging.publish(overwrite, Some(cancel))?;
     Ok(EncodeOutcome {
         output_path: output_path.to_path_buf(),
         input_bytes: probe.file_size(),
@@ -246,7 +202,6 @@ where
     F: FnMut(ProgressUpdate),
 {
     let staging = StagingOutput::new(output_path)?;
-    let staged_out = staging.ffmpeg_staged_path()?;
     let pass_dir = TempDir::new().context("create temp dir for ffmpeg 2-pass logs")?;
 
     let mut cur_plan = plan.clone();
@@ -259,7 +214,7 @@ where
         if cur_plan.two_pass && cur_plan.hw_encoder.is_none() {
             let log_prefix = pass_dir.path().join("passlog");
             if !pass1_done {
-                let p1_args = build_video_pass1_args(probe, &cur_plan, &log_prefix);
+                let p1_args = build_video_twopass_args(probe, &cur_plan, 1, &log_prefix, None);
                 run_ffmpeg_with_progress(
                     &p1_args,
                     cur_plan.duration.as_f64(),
@@ -270,7 +225,8 @@ where
                 )?;
                 pass1_done = true;
             }
-            let p2_args = build_video_pass2_args(probe, &cur_plan, &log_prefix, &staged_out);
+            let p2_args =
+                build_video_twopass_args(probe, &cur_plan, 2, &log_prefix, Some(staging.path()));
             run_ffmpeg_with_progress(
                 &p2_args,
                 cur_plan.duration.as_f64(),
@@ -280,7 +236,7 @@ where
                 &mut *on_progress,
             )?;
         } else {
-            let args = build_video_single_pass_args(probe, &cur_plan, &staged_out);
+            let args = build_video_single_pass_args(probe, &cur_plan, staging.path());
             run_ffmpeg_with_progress(
                 &args,
                 cur_plan.duration.as_f64(),
@@ -295,7 +251,7 @@ where
         smallest_seen = Some(smallest_seen.map_or(actual, |s| s.min(actual)));
 
         let Some(target) = cur_plan.target_size else {
-            staging.publish(overwrite, None, Some(cancel))?;
+            staging.publish(overwrite, Some(cancel))?;
             return Ok(EncodeOutcome {
                 output_path: output_path.to_path_buf(),
                 input_bytes: probe.file_size(),
@@ -308,7 +264,7 @@ where
         };
 
         if actual <= target.as_u64() {
-            staging.publish(overwrite, None, Some(cancel))?;
+            staging.publish(overwrite, Some(cancel))?;
             let mut notes = Vec::new();
             if fell_back_to_software {
                 notes.push(
@@ -423,62 +379,12 @@ fn push_common_video_input_args(args: &mut Vec<String>, probe: &ProbeResult, pla
     }
 }
 
-fn build_video_pass1_args(probe: &ProbeResult, plan: &VideoPlan, log_prefix: &Path) -> Vec<String> {
-    let mut args = Vec::new();
-    push_common_video_input_args(&mut args, probe, plan);
-    args.extend([
-        "-c:v".to_owned(),
-        plan.codec.software_encoder().to_owned(),
-        "-b:v".to_owned(),
-        plan.video_bitrate.as_ffmpeg_arg(),
-    ]);
-    match plan.codec {
-        VideoCodec::H264 => {
-            args.extend([
-                "-preset".to_owned(),
-                "medium".to_owned(),
-                "-pass".to_owned(),
-                "1".to_owned(),
-                "-passlogfile".to_owned(),
-                log_prefix.to_string_lossy().into_owned(),
-            ]);
-        }
-        VideoCodec::Hevc => {
-            let stats = log_prefix.with_extension("x265.log");
-            args.extend([
-                "-preset".to_owned(),
-                "medium".to_owned(),
-                "-x265-params".to_owned(),
-                format!("pass=1:stats={}", stats.display()),
-            ]);
-        }
-        VideoCodec::Vp9 => {
-            args.extend([
-                "-pass".to_owned(),
-                "1".to_owned(),
-                "-passlogfile".to_owned(),
-                log_prefix.to_string_lossy().into_owned(),
-                "-speed".to_owned(),
-                "4".to_owned(),
-            ]);
-        }
-        VideoCodec::Av1 => {}
-    }
-    args.extend([
-        "-an".to_owned(),
-        "-sn".to_owned(),
-        "-f".to_owned(),
-        "null".to_owned(),
-        "-".to_owned(),
-    ]);
-    args
-}
-
-fn build_video_pass2_args(
+fn build_video_twopass_args(
     probe: &ProbeResult,
     plan: &VideoPlan,
+    pass: u8,
     log_prefix: &Path,
-    out_path: &Path,
+    out_path: Option<&Path>,
 ) -> Vec<String> {
     let mut args = Vec::new();
     push_common_video_input_args(&mut args, probe, plan);
@@ -494,35 +400,45 @@ fn build_video_pass2_args(
                 "-preset".to_owned(),
                 "medium".to_owned(),
                 "-pass".to_owned(),
-                "2".to_owned(),
+                pass.to_string(),
                 "-passlogfile".to_owned(),
                 log_prefix.to_string_lossy().into_owned(),
             ]);
         }
         VideoCodec::Hevc => {
             let stats = log_prefix.with_extension("x265.log");
+            args.extend(["-preset".to_owned(), "medium".to_owned()]);
+            if pass == 2 {
+                args.extend(["-tag:v".to_owned(), "hvc1".to_owned()]);
+            }
             args.extend([
-                "-preset".to_owned(),
-                "medium".to_owned(),
-                "-tag:v".to_owned(),
-                "hvc1".to_owned(),
                 "-x265-params".to_owned(),
-                format!("pass=2:stats={}", stats.display()),
+                format!("pass={pass}:stats={}", stats.display()),
             ]);
         }
         VideoCodec::Vp9 => {
             args.extend([
                 "-pass".to_owned(),
-                "2".to_owned(),
+                pass.to_string(),
                 "-passlogfile".to_owned(),
                 log_prefix.to_string_lossy().into_owned(),
                 "-speed".to_owned(),
-                "2".to_owned(),
+                if pass == 1 { "4" } else { "2" }.to_owned(),
             ]);
         }
         VideoCodec::Av1 => {}
     }
-    push_video_audio_and_mux_args(&mut args, probe, plan, out_path);
+    if let Some(out) = out_path {
+        push_video_audio_and_mux_args(&mut args, plan, out);
+    } else {
+        args.extend([
+            "-an".to_owned(),
+            "-sn".to_owned(),
+            "-f".to_owned(),
+            "null".to_owned(),
+            "-".to_owned(),
+        ]);
+    }
     args
 }
 
@@ -569,97 +485,11 @@ fn build_video_single_pass_args(
     if plan.codec == VideoCodec::Hevc {
         args.extend(["-tag:v".to_owned(), "hvc1".to_owned()]);
     }
-    push_video_audio_and_mux_args(&mut args, probe, plan, out_path);
+    push_video_audio_and_mux_args(&mut args, plan, out_path);
     args
 }
 
-/// Map subtitle streams compatible with `ext` alongside explicit video/audio maps, converting
-/// incompatible text subtitle codecs per track during transcoding and skipping unsupported ones
-/// in stream-copy mode.
-fn push_compatible_subtitle_maps(
-    args: &mut Vec<String>,
-    subtitles: &[SubtitleStreamInfo],
-    ext: &str,
-    stream_copy_only: bool,
-) {
-    if subtitles.is_empty() {
-        return;
-    }
-    let is_text_sub = |codec: &str| {
-        matches!(
-            codec,
-            "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text"
-        )
-    };
-    let is_mkv_native_sub = |codec: &str| {
-        matches!(
-            codec,
-            "subrip"
-                | "srt"
-                | "ass"
-                | "ssa"
-                | "webvtt"
-                | "text"
-                | "dvd_subtitle"
-                | "hdmv_pgs_subtitle"
-                | "hdmv_text_subtitle"
-                | "dvb_subtitle"
-                | "arib_caption"
-        )
-    };
-    let mut out_sub_idx = 0_usize;
-    let mut per_track_codecs: Vec<(usize, &'static str)> = Vec::new();
-    for sub in subtitles {
-        let codec = sub.codec_name.as_str();
-        let target_codec: Option<&'static str> = match ext {
-            "mkv" | "mka" | "mks" => {
-                if is_mkv_native_sub(codec) {
-                    Some("copy")
-                } else if !stream_copy_only && is_text_sub(codec) {
-                    Some("srt")
-                } else {
-                    None
-                }
-            }
-            "mp4" | "m4v" | "mov" => {
-                if codec == "mov_text" {
-                    Some("copy")
-                } else if !stream_copy_only && is_text_sub(codec) {
-                    Some("mov_text")
-                } else {
-                    None
-                }
-            }
-            "webm" => {
-                if codec == "webvtt" {
-                    Some("copy")
-                } else if !stream_copy_only && is_text_sub(codec) {
-                    Some("webvtt")
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(sub_codec) = target_codec {
-            args.extend(["-map".to_owned(), format!("0:{}", sub.index)]);
-            if !stream_copy_only {
-                per_track_codecs.push((out_sub_idx, sub_codec));
-            }
-            out_sub_idx += 1;
-        }
-    }
-    for (idx, sub_codec) in per_track_codecs {
-        args.extend([format!("-c:s:{idx}"), sub_codec.to_owned()]);
-    }
-}
-
-fn push_video_audio_and_mux_args(
-    args: &mut Vec<String>,
-    probe: &ProbeResult,
-    plan: &VideoPlan,
-    out_path: &Path,
-) {
+fn push_video_audio_and_mux_args(args: &mut Vec<String>, plan: &VideoPlan, out_path: &Path) {
     let ext = out_path
         .extension()
         .and_then(|e| e.to_str())
@@ -683,7 +513,7 @@ fn push_video_audio_and_mux_args(
     } else {
         args.push("-an".to_owned());
     }
-    push_compatible_subtitle_maps(args, &probe.subtitles, &ext, false);
+    args.push("-sn".to_owned());
     if plan.strip_metadata {
         args.extend(["-map_metadata".to_owned(), "-1".to_owned()]);
     }
@@ -742,8 +572,7 @@ where
         if matches!(audio_ext.as_str(), "m4a" | "mp4" | "mov") {
             args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
         }
-        let staged_out = staging.ffmpeg_staged_path()?;
-        args.push(staged_out.to_string_lossy().into_owned());
+        args.push(staging.path().to_string_lossy().into_owned());
 
         run_ffmpeg_with_progress(
             &args,
@@ -772,7 +601,7 @@ where
             );
         }
 
-        staging.publish(overwrite, None, Some(cancel))?;
+        staging.publish(overwrite, Some(cancel))?;
         return Ok(EncodeOutcome {
             output_path: output_path.to_path_buf(),
             input_bytes: probe.file_size(),
