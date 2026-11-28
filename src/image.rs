@@ -20,8 +20,7 @@ use png::{BitDepth, ColorType as PngColorType, Compression, Encoder as PngEncode
 use crate::config::ImageFormat;
 use crate::encode::EncodeOutcome;
 use crate::ffmpeg::{
-    CancelToken, ProgressUpdate, TempFileGuard, create_sibling_temp, publish_temp_file,
-    run_ffmpeg_with_progress, sibling_temp_path, validate_output_safety,
+    CancelToken, ProgressUpdate, StagingOutput, run_ffmpeg_with_progress, validate_output_safety,
 };
 use crate::plan::{ImagePlan, MediaPlan, validate_output_container};
 use crate::probe::ProbeResult;
@@ -170,11 +169,13 @@ where
         validate_output_safety(&probe.path, &final_output_path, overwrite)?;
     }
 
-    let (mut f, mut guard) = create_sibling_temp(&final_output_path)?;
-    f.write_all(&final_bytes).context("write temp image")?;
-    f.sync_all().context("sync temp image")?;
-    drop(f);
-    publish_temp_file(&mut guard, &final_output_path, overwrite)?;
+    let staging = StagingOutput::new(&final_output_path)?;
+    {
+        let mut f = staging.create_file(overwrite)?;
+        f.write_all(&final_bytes).context("write temp image")?;
+        f.sync_all().context("sync temp image")?;
+    }
+    staging.publish(overwrite, None, Some(cancel))?;
 
     on_progress(ProgressUpdate {
         pass: 1,
@@ -1136,8 +1137,7 @@ fn execute_animated_via_ffmpeg<F>(
 where
     F: FnMut(ProgressUpdate),
 {
-    let tmp = sibling_temp_path(output_path)?;
-    let mut guard = TempFileGuard::new(tmp);
+    let staging = StagingOutput::new(output_path)?;
     let ext = output_path
         .extension()
         .and_then(|e| e.to_str())
@@ -1212,7 +1212,7 @@ where
             }
             _ => unreachable!("checked above"),
         }
-        args.push(guard.path().to_string_lossy().into_owned());
+        args.push(staging.staged_path().to_string_lossy().into_owned());
 
         run_ffmpeg_with_progress(
             &args,
@@ -1222,11 +1222,9 @@ where
             cancel,
             &mut *on_progress,
         )?;
-        let out_bytes = fs::metadata(guard.path())
-            .context("stat animated image output")?
-            .len();
+        let out_bytes = staging.staged_len()?;
         if plan.target_size.is_none_or(|t| out_bytes <= t.as_u64()) {
-            publish_temp_file(&mut guard, output_path, overwrite)?;
+            staging.publish(overwrite, None, Some(cancel))?;
             return Ok(EncodeOutcome {
                 output_path: output_path.to_path_buf(),
                 input_bytes: probe.file_size(),
@@ -1239,7 +1237,7 @@ where
         }
     }
 
-    let last_bytes = fs::metadata(guard.path()).map(|m| m.len()).unwrap_or(0);
+    let last_bytes = staging.staged_len().unwrap_or(0);
     bail!(
         "animated image ({}) still exceeded target size {}",
         Bytes(last_bytes).format_detailed(),

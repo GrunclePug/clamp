@@ -24,8 +24,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 #[cfg(unix)]
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, fchmod, linkat, mkdirat, openat, renameat, statat,
-    unlinkat,
+    AtFlags, FileType, Mode, OFlags, fchmod, linkat, mkdirat, openat, renameat, statat, unlinkat,
 };
 #[cfg(target_os = "linux")]
 use rustix::fs::{RenameFlags, renameat_with};
@@ -33,7 +32,9 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::config::ArchiveFormat;
-use crate::ffmpeg::{CancelToken, create_sibling_temp, publish_temp_file};
+#[cfg(unix)]
+use crate::ffmpeg::open_dir_nofollow_from_root;
+use crate::ffmpeg::{CancelToken, StagingOutput};
 use crate::units::Bytes;
 
 /// Progress update emitted during archive pack or extract operations.
@@ -274,7 +275,8 @@ where
     let files_packed = items.iter().filter(|i| !i.is_dir).count();
     let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
 
-    let (file, mut guard) = create_sibling_temp(output_path)?;
+    let staging = StagingOutput::new(output_path)?;
+    let file = staging.create_file(false)?;
 
     let mut bytes_done = 0_u64;
     match format {
@@ -368,13 +370,8 @@ where
         }
     }
 
-    if cancel.load(Ordering::Relaxed) {
-        bail!("operation cancelled");
-    }
-    let out_bytes = fs::metadata(guard.path())
-        .context("stat packed archive")?
-        .len();
-    publish_temp_file(&mut guard, output_path, overwrite)?;
+    let out_bytes = staging.staged_len()?;
+    staging.publish(overwrite, None, Some(cancel))?;
 
     Ok(PackOutcome {
         output_path: output_path.to_path_buf(),
@@ -519,15 +516,10 @@ where
         .with_context(|| format!("create destination directory {}", dest_dir.display()))?;
     let canon_dest = fs::canonicalize(dest_dir)
         .with_context(|| format!("canonicalize destination {}", dest_dir.display()))?;
+    // Acquire root_fd via a component-by-component no-follow walk anchored at `/` so a symlink
+    // substituted between canonicalize and open cannot redirect extraction writes.
     #[cfg(unix)]
-    let root_fd = openat(
-        CWD,
-        &canon_dest,
-        OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)
-    .with_context(|| format!("open extraction root {}", canon_dest.display()))?;
+    let root_fd = open_dir_nofollow_from_root(&canon_dest)?;
 
     let mut files_extracted = 0_usize;
     let mut bytes_written = 0_u64;
@@ -844,8 +836,15 @@ fn copy_bounded_under_dirfd<R: Read>(
         }
     };
 
-    // Create an exclusively owned sibling temp file under the verified parent dirfd using 0o666
-    // so new files automatically inherit umask-derived permissions rather than 0600.
+    // Create an exclusively owned sibling temp file under the verified parent dirfd.
+    // Overwrites stage privately at 0o600 until the destination's ordinary mode is applied via
+    // fchmod, preventing transient exposure of private file contents; new files use 0o666 so the
+    // kernel applies umask-derived permissions.
+    let initial_mode = if overwrite && existing_mode.is_some() {
+        Mode::from_raw_mode(0o600)
+    } else {
+        Mode::from_raw_mode(0o666)
+    };
     let pid = std::process::id();
     let (tmp_fd, tmp_name) = {
         let mut created: Option<(OwnedFd, String)> = None;
@@ -857,7 +856,7 @@ fn copy_bounded_under_dirfd<R: Read>(
                 parent_fd,
                 &candidate,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o666),
+                initial_mode,
             ) {
                 Ok(fd) => {
                     created = Some((fd, candidate));
@@ -905,27 +904,43 @@ fn copy_bounded_under_dirfd<R: Read>(
         })?;
     }
 
-    // Preserve ordinary destination permissions when overwriting an existing regular file.
-    if overwrite && let Some(mode) = existing_mode {
+    // Re-verify destination under parent_fd is not a symlink and refresh ordinary permissions
+    // right before atomic publish.
+    let final_existing_mode = match statat(parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => match FileType::from_raw_mode(st.st_mode) {
+            FileType::Symlink => {
+                bail!(
+                    "refusing to write through existing symlink {}",
+                    display_path.display()
+                );
+            }
+            FileType::Directory => {
+                bail!(
+                    "destination {} is an existing directory",
+                    display_path.display()
+                );
+            }
+            FileType::RegularFile => Some(Mode::from_raw_mode(st.st_mode & 0o777)),
+            _ => None,
+        },
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(e) => {
+            return Err(io::Error::from(e))
+                .with_context(|| format!("stat destination {}", display_path.display()));
+        }
+    };
+
+    // Preserve ordinary destination permissions via the owned file handle when overwriting.
+    if overwrite && let Some(mode) = final_existing_mode.or(existing_mode) {
         fchmod(&tmp_file, mode)
             .map_err(io::Error::from)
             .with_context(|| format!("preserve permissions for {}", display_path.display()))?;
     }
     drop(tmp_file);
 
-    // Check cancellation immediately before publishing so cancelled jobs never overwrite destinations.
+    // Check cancellation after all preflight/fchmod calls, immediately before rename/link.
     if cancel.load(Ordering::Relaxed) {
         bail!("operation cancelled");
-    }
-
-    // Re-verify destination under parent_fd is not a symlink right before atomic publish.
-    if let Ok(st) = statat(parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
-        && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
-    {
-        bail!(
-            "refusing to write through existing symlink {}",
-            display_path.display()
-        );
     }
 
     if overwrite {

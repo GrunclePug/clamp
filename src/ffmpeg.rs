@@ -1,23 +1,38 @@
 //! Safe `ffmpeg` subprocess execution, progress parsing, cancellation, and atomic output helpers.
 
+#[cfg(unix)]
 use std::collections::hash_map::RandomState;
+#[cfg(unix)]
+use std::ffi::OsString;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 #[cfg(unix)]
-use rustix::fs::{CWD, Mode, OFlags, openat};
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, fchmod, linkat, mkdirat, openat, renameat, statat,
+    unlinkat,
+};
 #[cfg(target_os = "linux")]
 use rustix::fs::{RenameFlags, renameat_with};
+#[cfg(not(unix))]
+use tempfile::TempDir;
 
 /// Shared cancellation flag checked by long-running ffmpeg or archive workers.
 pub type CancelToken = Arc<AtomicBool>;
@@ -75,94 +90,434 @@ impl Drop for ChildGuard {
     }
 }
 
-/// RAII guard removing a temporary sibling output file unless explicitly disarmed after rename.
-pub struct TempFileGuard {
-    path: Option<PathBuf>,
-}
+/// Walk an already-canonicalized absolute directory path component-by-component starting from `/`
+/// using `O_DIRECTORY | O_NOFOLLOW` so a substituted symlink cannot redirect the directory fd.
+#[cfg(unix)]
+pub(crate) fn open_dir_nofollow_from_root(canon_dir: &Path) -> Result<OwnedFd> {
+    let mut current = openat(CWD, "/", OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(std::io::Error::from)
+        .context("open filesystem root directory")?;
 
-impl TempFileGuard {
-    /// Guard `path` so it is deleted on early return or error.
-    pub const fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    /// Borrow the guarded path.
-    pub fn path(&self) -> &Path {
-        self.path.as_deref().expect("TempFileGuard path present")
-    }
-
-    /// Disarm the guard (typically right after renaming the temp file into place).
-    pub fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = &self.path {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Create an exclusively owned sibling temporary file with a random name (`O_CREAT | O_EXCL | O_NOFOLLOW`
-/// and umask-derived `0o666` permissions on Unix), preserving `output`'s extension for `ffmpeg`.
-pub fn create_sibling_temp(output: &Path) -> Result<(File, TempFileGuard)> {
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("create output directory {}", parent.display()))?;
-    let ext = output
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty())
-        .unwrap_or("tmp");
-    let pid = std::process::id();
-
-    for _ in 0..64 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let rand = RandomState::new().hash_one((pid, seq, Instant::now()));
-        let candidate = parent.join(format!(".clamp-tmp-{pid}-{seq}-{rand:016x}.{ext}"));
-        #[cfg(unix)]
-        let open_res = openat(
-            CWD,
-            &candidate,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o666),
-        )
-        .map(File::from)
-        .map_err(std::io::Error::from);
-        #[cfg(not(unix))]
-        let open_res = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate);
-
-        match open_res {
-            Ok(file) => return Ok((file, TempFileGuard::new(candidate))),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("create sibling temp {}", candidate.display()));
+    for comp in canon_dir.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => {
+                current = openat(
+                    current.as_fd(),
+                    seg,
+                    OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| match e {
+                    rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => anyhow::anyhow!(
+                        "refusing to traverse symlink or non-directory component {:?} in {}",
+                        seg.to_string_lossy(),
+                        canon_dir.display()
+                    ),
+                    other => anyhow::Error::new(std::io::Error::from(other)).context(format!(
+                        "open directory component {:?} in {}",
+                        seg.to_string_lossy(),
+                        canon_dir.display()
+                    )),
+                })?;
+            }
+            _ => {
+                bail!("non-canonical path component in {}", canon_dir.display());
             }
         }
     }
-    bail!(
-        "failed to allocate unique temporary file in {}",
-        parent.display()
-    );
+    Ok(current)
 }
 
-/// Reserve a unique sibling temp path preserving `output`'s file extension so `ffmpeg` infers the muxer.
-pub fn sibling_temp_path(output: &Path) -> Result<PathBuf> {
-    let (_file, mut guard) = create_sibling_temp(output)?;
-    let path = guard.path().to_path_buf();
-    guard.disarm();
-    Ok(path)
+#[cfg(unix)]
+static STAGE_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Protected same-filesystem staging directory (`0700` on Unix) holding one staged output file.
+///
+/// Both external subprocesses (`ffmpeg -y`) and Rust writers write inside this private directory
+/// created strictly relative to the verified parent directory fd so symlinks cannot be substituted
+/// before open, permissions are applied through an owned file descriptor, and publication into the
+/// destination directory is atomic on the same filesystem.
+pub struct StagingOutput {
+    #[cfg(not(unix))]
+    _stage_dir: TempDir,
+    #[cfg(unix)]
+    stage_dir_name: String,
+    #[cfg(unix)]
+    stage_fd: OwnedFd,
+    stage_name: String,
+    staged_path: PathBuf,
+    #[cfg(unix)]
+    parent_fd: OwnedFd,
+    #[cfg(unix)]
+    dest_name: OsString,
+    dest_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for StagingOutput {
+    fn drop(&mut self) {
+        let _ = unlinkat(self.stage_fd.as_fd(), &self.stage_name, AtFlags::empty());
+        let _ = unlinkat(
+            self.parent_fd.as_fd(),
+            &self.stage_dir_name,
+            AtFlags::REMOVEDIR,
+        );
+    }
+}
+
+impl StagingOutput {
+    /// Allocate a private (`0700` on Unix) same-filesystem staging directory next to `output`,
+    /// preserving `output`'s extension on the staged filename so `ffmpeg` infers the requested muxer.
+    pub fn new(output: &Path) -> Result<Self> {
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dest_file_name = output
+            .file_name()
+            .with_context(|| format!("output path {} has no file name", output.display()))?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create output directory {}", parent.display()))?;
+        let ext = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("tmp");
+        let stage_name = format!("out.{ext}");
+
+        #[cfg(unix)]
+        {
+            let canon_parent = fs::canonicalize(parent)
+                .with_context(|| format!("canonicalize output directory {}", parent.display()))?;
+            let parent_fd = open_dir_nofollow_from_root(&canon_parent)?;
+            let pid = std::process::id();
+            let mut created_name: Option<String> = None;
+            for _ in 0..64 {
+                let seq = STAGE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let rand = RandomState::new().hash_one((pid, seq, Instant::now()));
+                let candidate = format!(".clamp-stage-{pid}-{seq}-{rand:016x}");
+                match mkdirat(parent_fd.as_fd(), &candidate, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => {
+                        created_name = Some(candidate);
+                        break;
+                    }
+                    Err(rustix::io::Errno::EXIST) => continue,
+                    Err(e) => {
+                        return Err(std::io::Error::from(e)).with_context(|| {
+                            format!("create staging directory in {}", canon_parent.display())
+                        });
+                    }
+                }
+            }
+            let stage_dir_name = created_name.context("failed to allocate staging directory")?;
+            let stage_fd = match openat(
+                parent_fd.as_fd(),
+                &stage_dir_name,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    let _ = unlinkat(parent_fd.as_fd(), &stage_dir_name, AtFlags::REMOVEDIR);
+                    return Err(std::io::Error::from(e)).context("open staging directory fd");
+                }
+            };
+            let staged_path = canon_parent.join(&stage_dir_name).join(&stage_name);
+            Ok(Self {
+                stage_dir_name,
+                stage_fd,
+                stage_name,
+                staged_path,
+                parent_fd,
+                dest_name: dest_file_name.to_os_string(),
+                dest_path: output.to_path_buf(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let stage_dir = tempfile::Builder::new()
+                .prefix(".clamp-stage-")
+                .tempdir_in(parent)
+                .with_context(|| format!("create staging directory in {}", parent.display()))?;
+            let staged_path = stage_dir.path().join(&stage_name);
+            Ok(Self {
+                _stage_dir: stage_dir,
+                stage_name,
+                staged_path,
+                dest_path: output.to_path_buf(),
+            })
+        }
+    }
+
+    /// Path of the staged file inside the private staging directory (safe to pass to `ffmpeg -y`).
+    pub fn staged_path(&self) -> &Path {
+        &self.staged_path
+    }
+
+    /// Exclusively create and return an owned write handle for the staged file.
+    ///
+    /// When `private` is true, creates the file with mode `0600` on Unix; otherwise uses `0666`
+    /// (umask-derived permissions while still shielded inside the `0700` staging directory).
+    pub fn create_file(&self, private: bool) -> Result<File> {
+        #[cfg(unix)]
+        {
+            let mode = if private {
+                Mode::from_raw_mode(0o600)
+            } else {
+                Mode::from_raw_mode(0o666)
+            };
+            let fd = openat(
+                self.stage_fd.as_fd(),
+                &self.stage_name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                mode,
+            )
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("create staged file {}", self.staged_path.display()))?;
+            Ok(File::from(fd))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = private;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&self.staged_path)
+                .with_context(|| format!("create staged file {}", self.staged_path.display()))
+        }
+    }
+
+    /// Return the current byte length of the staged file without following symlinks.
+    pub fn staged_len(&self) -> Result<u64> {
+        #[cfg(unix)]
+        {
+            let st = statat(
+                self.stage_fd.as_fd(),
+                &self.stage_name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("stat staged file {}", self.staged_path.display()))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                bail!(
+                    "staged output {} is not a regular file",
+                    self.staged_path.display()
+                );
+            }
+            Ok(st.st_size.max(0) as u64)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(fs::symlink_metadata(&self.staged_path)
+                .with_context(|| format!("stat staged file {}", self.staged_path.display()))?
+                .len())
+        }
+    }
+
+    /// Atomically publish the staged file to the destination path.
+    ///
+    /// - Rejects symlink or directory destinations.
+    /// - When `overwrite` is true and an existing regular file is being replaced, preserves only its
+    ///   ordinary permission bits (`& 0o777`) through the owned staged file descriptor.
+    /// - When creating a new destination and `new_file_mode` is `Some(bits)`, applies `bits & 0o777`
+    ///   through the owned staged file descriptor (e.g. preserving source permissions on copy).
+    /// - Checks `cancel` after all preflight/permission operations, immediately before rename/link.
+    /// - When `overwrite` is false, uses atomic `RENAME_NOREPLACE` or `linkat` + `unlinkat` and
+    ///   never falls back to a racy check-then-rename.
+    pub fn publish(
+        &self,
+        overwrite: bool,
+        new_file_mode: Option<u32>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let staged_fd = openat(
+                self.stage_fd.as_fd(),
+                &self.stage_name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("open staged output {}", self.staged_path.display()))?;
+
+            let existing_ordinary_mode = match statat(
+                self.parent_fd.as_fd(),
+                &self.dest_name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(st) => match FileType::from_raw_mode(st.st_mode) {
+                    FileType::Symlink => {
+                        bail!(
+                            "refusing to overwrite symlink destination {}",
+                            self.dest_path.display()
+                        );
+                    }
+                    FileType::Directory => {
+                        bail!(
+                            "destination {} is an existing directory",
+                            self.dest_path.display()
+                        );
+                    }
+                    ft => {
+                        if !overwrite {
+                            bail!(
+                                "output {} already exists (pass --overwrite to replace it)",
+                                self.dest_path.display()
+                            );
+                        }
+                        (ft == FileType::RegularFile).then_some(st.st_mode & 0o777)
+                    }
+                },
+                Err(rustix::io::Errno::NOENT) => None,
+                Err(e) => {
+                    return Err(std::io::Error::from(e))
+                        .with_context(|| format!("stat destination {}", self.dest_path.display()));
+                }
+            };
+
+            let target_mode = if overwrite {
+                existing_ordinary_mode.or_else(|| new_file_mode.map(|m| m & 0o777))
+            } else {
+                new_file_mode.map(|m| m & 0o777)
+            };
+            if let Some(bits) = target_mode {
+                fchmod(staged_fd.as_fd(), Mode::from_raw_mode(bits))
+                    .map_err(std::io::Error::from)
+                    .with_context(|| {
+                        format!(
+                            "set permissions on staged output for {}",
+                            self.dest_path.display()
+                        )
+                    })?;
+            }
+            drop(staged_fd);
+
+            if let Some(token) = cancel
+                && token.load(Ordering::Relaxed)
+            {
+                bail!("operation cancelled");
+            }
+
+            if overwrite {
+                renameat(
+                    self.stage_fd.as_fd(),
+                    &self.stage_name,
+                    self.parent_fd.as_fd(),
+                    &self.dest_name,
+                )
+                .map_err(std::io::Error::from)
+                .with_context(|| {
+                    format!(
+                        "publish {} -> {}",
+                        self.staged_path.display(),
+                        self.dest_path.display()
+                    )
+                })?;
+                return Ok(());
+            }
+
+            #[cfg(target_os = "linux")]
+            match renameat_with(
+                self.stage_fd.as_fd(),
+                &self.stage_name,
+                self.parent_fd.as_fd(),
+                &self.dest_name,
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(rustix::io::Errno::EXIST) => {
+                    bail!(
+                        "output {} already exists (pass --overwrite to replace it)",
+                        self.dest_path.display()
+                    );
+                }
+                Err(
+                    rustix::io::Errno::INVAL
+                    | rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::OPNOTSUPP,
+                ) => {
+                    // Fall through to atomic linkat + unlinkat below.
+                }
+                Err(e) => {
+                    return Err(std::io::Error::from(e)).with_context(|| {
+                        format!(
+                            "publish {} -> {}",
+                            self.staged_path.display(),
+                            self.dest_path.display()
+                        )
+                    });
+                }
+            }
+
+            match linkat(
+                self.stage_fd.as_fd(),
+                &self.stage_name,
+                self.parent_fd.as_fd(),
+                &self.dest_name,
+                AtFlags::empty(),
+            ) {
+                Ok(()) => {
+                    let _ = unlinkat(self.stage_fd.as_fd(), &self.stage_name, AtFlags::empty());
+                    Ok(())
+                }
+                Err(rustix::io::Errno::EXIST) => {
+                    bail!(
+                        "output {} already exists (pass --overwrite to replace it)",
+                        self.dest_path.display()
+                    );
+                }
+                Err(e) => Err(std::io::Error::from(e)).with_context(|| {
+                    format!(
+                        "atomic no-clobber publish {} -> {} failed (filesystem may not support RENAME_NOREPLACE or hard links)",
+                        self.staged_path.display(),
+                        self.dest_path.display()
+                    )
+                }),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = new_file_mode;
+            if let Ok(meta) = fs::symlink_metadata(&self.dest_path)
+                && meta.file_type().is_symlink()
+            {
+                bail!(
+                    "refusing to overwrite symlink destination {}",
+                    self.dest_path.display()
+                );
+            }
+            if let Some(token) = cancel
+                && token.load(Ordering::Relaxed)
+            {
+                bail!("operation cancelled");
+            }
+            if overwrite {
+                fs::rename(&self.staged_path, &self.dest_path)?;
+                return Ok(());
+            }
+            match fs::hard_link(&self.staged_path, &self.dest_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&self.staged_path);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    bail!(
+                        "output {} already exists (pass --overwrite to replace it)",
+                        self.dest_path.display()
+                    );
+                }
+                Err(e) => Err(e).with_context(|| {
+                    format!(
+                        "atomic no-clobber publish {} -> {} failed",
+                        self.staged_path.display(),
+                        self.dest_path.display()
+                    )
+                }),
+            }
+        }
+    }
 }
 
 /// Verify that `output` does not alias `input` (even via symlinks), is not a symlink itself,
@@ -203,95 +558,6 @@ pub fn validate_output_safety(input: &Path, output: &Path, overwrite: bool) -> R
         );
     }
     Ok(())
-}
-
-/// Atomically publish `temp_guard` to `final_path`, enforcing atomic no-clobber when `overwrite == false`.
-pub fn publish_temp_file(
-    temp_guard: &mut TempFileGuard,
-    final_path: &Path,
-    overwrite: bool,
-) -> Result<()> {
-    let existing_meta = fs::symlink_metadata(final_path).ok();
-    if let Some(meta) = &existing_meta
-        && meta.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to overwrite symlink destination {}",
-            final_path.display()
-        );
-    }
-    if overwrite {
-        // Preserve ordinary file permissions when replacing an existing destination.
-        if let Some(meta) = &existing_meta
-            && meta.file_type().is_file()
-        {
-            let _ = fs::set_permissions(temp_guard.path(), meta.permissions());
-        }
-        fs::rename(temp_guard.path(), final_path).with_context(|| {
-            format!(
-                "rename {} -> {}",
-                temp_guard.path().display(),
-                final_path.display()
-            )
-        })?;
-        temp_guard.disarm();
-        return Ok(());
-    }
-
-    // On Linux, prefer atomic RENAME_NOREPLACE (works even without hard-link support).
-    #[cfg(target_os = "linux")]
-    match renameat_with(
-        CWD,
-        temp_guard.path(),
-        CWD,
-        final_path,
-        RenameFlags::NOREPLACE,
-    ) {
-        Ok(()) => {
-            temp_guard.disarm();
-            return Ok(());
-        }
-        Err(rustix::io::Errno::EXIST) => {
-            bail!(
-                "output {} already exists (pass --overwrite to replace it)",
-                final_path.display()
-            );
-        }
-        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
-            // Fall through to atomic hard_link + unlink below.
-        }
-        Err(e) => {
-            return Err(std::io::Error::from(e)).with_context(|| {
-                format!(
-                    "publish {} -> {}",
-                    temp_guard.path().display(),
-                    final_path.display()
-                )
-            });
-        }
-    }
-
-    // Atomic no-clobber publish via hard_link + remove temp (never fall back to racy rename).
-    match fs::hard_link(temp_guard.path(), final_path) {
-        Ok(()) => {
-            let _ = fs::remove_file(temp_guard.path());
-            temp_guard.disarm();
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            bail!(
-                "output {} already exists (pass --overwrite to replace it)",
-                final_path.display()
-            );
-        }
-        Err(e) => Err(e).with_context(|| {
-            format!(
-                "atomic no-clobber publish {} -> {} failed (filesystem may not support RENAME_NOREPLACE or hard links)",
-                temp_guard.path().display(),
-                final_path.display()
-            )
-        }),
-    }
 }
 
 /// Run `ffmpeg` with `-progress pipe:1`, streaming progress callbacks and respecting `cancel`.
@@ -461,39 +727,65 @@ mod tests {
     }
 
     #[test]
-    fn sibling_temp_preserves_extension() {
+    fn staging_output_preserves_extension_in_private_dir() {
         let dir = TempDir::new().unwrap();
         let dst = dir.path().join("video.mp4");
-        let tmp = sibling_temp_path(&dst).unwrap();
-        assert_eq!(tmp.parent(), Some(dir.path()));
-        assert_eq!(tmp.extension().and_then(|e| e.to_str()), Some("mp4"));
+        let staging = StagingOutput::new(&dst).unwrap();
+        let staged = staging.staged_path();
+        assert_eq!(staged.extension().and_then(|e| e.to_str()), Some("mp4"));
+        assert_eq!(staged.parent().and_then(Path::parent), Some(dir.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stage_mode = fs::metadata(staged.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(stage_mode, 0o700, "staging directory must be 0700");
+        }
     }
 
     #[test]
-    fn publish_temp_file_no_clobber_and_rejects_symlink_destination() {
+    fn staging_publish_no_clobber_rejects_symlink_and_masks_special_bits() {
         let dir = TempDir::new().unwrap();
         let dst = dir.path().join("out.bin");
         fs::write(&dst, b"existing").unwrap();
 
-        let tmp = sibling_temp_path(&dst).unwrap();
-        fs::write(&tmp, b"replacement").unwrap();
-        let mut guard = TempFileGuard::new(tmp);
-        let err = publish_temp_file(&mut guard, &dst, false).unwrap_err();
+        let staging = StagingOutput::new(&dst).unwrap();
+        {
+            let mut f = staging.create_file(false).unwrap();
+            f.write_all(b"replacement").unwrap();
+        }
+        let err = staging.publish(false, None, None).unwrap_err();
         assert!(err.to_string().contains("already exists"));
         assert_eq!(fs::read(&dst).unwrap(), b"existing");
-        drop(guard);
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Special bits (e.g. sticky bit 0o1000) must not be copied onto replacement inode.
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o1640)).unwrap();
+            staging.publish(true, None, None).unwrap();
+            let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                mode, 0o0640,
+                "overwrite must preserve ordinary bits (0640) and drop special bits, got {mode:o}"
+            );
+
+            // Symlink destination must always be rejected.
             let target = dir.path().join("victim.bin");
             fs::write(&target, b"keep-me").unwrap();
             let link = dir.path().join("link.bin");
             std::os::unix::fs::symlink(&target, &link).unwrap();
 
-            let tmp2 = sibling_temp_path(&link).unwrap();
-            fs::write(&tmp2, b"pwned").unwrap();
-            let mut guard2 = TempFileGuard::new(tmp2);
-            let err2 = publish_temp_file(&mut guard2, &link, true).unwrap_err();
+            let staging2 = StagingOutput::new(&link).unwrap();
+            {
+                let mut f = staging2.create_file(false).unwrap();
+                f.write_all(b"pwned").unwrap();
+            }
+            let err2 = staging2.publish(true, None, None).unwrap_err();
             assert!(err2.to_string().contains("symlink"));
             assert_eq!(fs::read(&target).unwrap(), b"keep-me");
         }

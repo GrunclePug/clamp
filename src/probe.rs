@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+#[cfg(test)]
+use std::io::Cursor;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
@@ -305,20 +307,27 @@ fn probe_image(path: &Path, ext: &str, file_size_bytes: u64) -> Result<ProbeResu
     })
 }
 
-/// Detect animated GIF, APNG (`acTL` chunk), or animated WebP (`ANIM` chunk).
+/// Detect animated GIF, APNG (`acTL` chunk before first `IDAT`), or animated WebP (`ANIM` chunk).
 pub fn detect_animated_image(path: &Path, ext: &str) -> Result<bool> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut head = vec![0_u8; 65_536];
-    let n = file.read(&mut head).context("read image header")?;
-    head.truncate(n);
+    let mut magic = [0_u8; 12];
+    let n = file.read(&mut magic).context("read image signature")?;
+    let sig = &magic[..n];
 
-    if head.starts_with(b"\x89PNG\r\n\x1a\n") || matches!(ext, "png" | "apng") {
-        return Ok(scan_png_has_actl(&head));
+    if sig.starts_with(b"\x89PNG\r\n\x1a\n") || matches!(ext, "png" | "apng") {
+        file.seek(SeekFrom::Start(0))
+            .context("rewind PNG for chunk scan")?;
+        return reader_png_has_actl(&mut file);
     }
-    if head.starts_with(b"RIFF") && head.len() >= 12 && &head[8..12] == b"WEBP" {
+    if sig.starts_with(b"RIFF") && sig.len() >= 12 && &sig[8..12] == b"WEBP" {
+        file.seek(SeekFrom::Start(0))
+            .context("rewind WebP for header scan")?;
+        let mut head = vec![0_u8; 65_536];
+        let m = file.read(&mut head).context("read WebP header")?;
+        head.truncate(m);
         return Ok(head.windows(4).any(|w| w == b"ANIM"));
     }
-    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") || ext == "gif" {
+    if sig.starts_with(b"GIF87a") || sig.starts_with(b"GIF89a") || ext == "gif" {
         use image::AnimationDecoder;
         let reader = BufReader::new(File::open(path)?);
         let decoder = image::codecs::gif::GifDecoder::new(reader)
@@ -331,28 +340,36 @@ pub fn detect_animated_image(path: &Path, ext: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn scan_png_has_actl(bytes: &[u8]) -> bool {
-    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-        return false;
+/// Stream-scan PNG chunks through the first `IDAT` (or `IEND`) without any 64 KiB cap.
+fn reader_png_has_actl<R: Read + Seek>(r: &mut R) -> Result<bool> {
+    let mut sig = [0_u8; 8];
+    if r.read_exact(&mut sig).is_err() || &sig != b"\x89PNG\r\n\x1a\n" {
+        return Ok(false);
     }
-    let mut pos = 8_usize;
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let ctype = &bytes[pos + 4..pos + 8];
+    let mut hdr = [0_u8; 8];
+    loop {
+        if r.read_exact(&mut hdr).is_err() {
+            return Ok(false);
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let ctype = &hdr[4..8];
         if ctype == b"acTL" {
-            return true;
+            return Ok(true);
         }
         if ctype == b"IDAT" || ctype == b"IEND" {
-            return false;
+            return Ok(false);
         }
-        let next = pos.saturating_add(12).saturating_add(len);
-        if next <= pos || next > bytes.len() {
-            break;
+        let skip = i64::from(len) + 4; // payload + CRC
+        if r.seek(SeekFrom::Current(skip)).is_err() {
+            return Ok(false);
         }
-        pos = next;
     }
-    false
+}
+
+#[cfg(test)]
+fn scan_png_has_actl(bytes: &[u8]) -> bool {
+    let mut cursor = Cursor::new(bytes);
+    reader_png_has_actl(&mut cursor).unwrap_or(false)
 }
 
 #[derive(Debug, Deserialize)]
@@ -847,5 +864,23 @@ mod tests {
 
         let apng = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x08acTL01234567\x00\x00\x00\x00\x00\x00\x00\x00IDAT\x00\x00\x00\x00";
         assert!(scan_png_has_actl(apng));
+
+        // Valid APNG whose acTL chunk appears past 64 KiB (after an 80 KiB ancillary tEXt chunk).
+        let mut big_apng = Vec::new();
+        big_apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let text_len = 80_000_u32;
+        big_apng.extend_from_slice(&text_len.to_be_bytes());
+        big_apng.extend_from_slice(b"tEXt");
+        big_apng.resize(big_apng.len() + text_len as usize + 4, b'A');
+        big_apng.extend_from_slice(&8_u32.to_be_bytes());
+        big_apng.extend_from_slice(b"acTL");
+        big_apng.extend_from_slice(&[0_u8; 12]);
+        big_apng.extend_from_slice(&0_u32.to_be_bytes());
+        big_apng.extend_from_slice(b"IDAT");
+        big_apng.extend_from_slice(&[0_u8; 4]);
+        assert!(
+            scan_png_has_actl(&big_apng),
+            "acTL past 64 KiB must still be detected before IDAT"
+        );
     }
 }

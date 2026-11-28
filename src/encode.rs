@@ -1,7 +1,9 @@
 //! Video and audio encoding execution with 2-pass VBR, HW backends, proportional retries, and strict size checks.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -10,8 +12,7 @@ use tempfile::TempDir;
 
 use crate::config::{HwBackend, VideoCodec};
 use crate::ffmpeg::{
-    CancelToken, ProgressUpdate, TempFileGuard, create_sibling_temp, publish_temp_file,
-    run_ffmpeg_with_progress, sibling_temp_path, validate_output_safety,
+    CancelToken, ProgressUpdate, StagingOutput, run_ffmpeg_with_progress, validate_output_safety,
 };
 use crate::plan::{
     AudioPlan, MediaPlan, StreamCopyPlan, VideoPlan, compute_retry_video_bitrate,
@@ -66,11 +67,25 @@ where
             if copy_if_already_fits {
                 validate_output_safety(&probe.path, output_path, overwrite)?;
                 validate_noop_copy_extension(&probe.path, output_path)?;
-                let (mut tmp_file, mut guard) = create_sibling_temp(output_path)?;
                 let mut src = File::open(&probe.path)
                     .with_context(|| format!("open {} for copy", probe.path.display()))?;
+                #[cfg(unix)]
+                let src_ordinary_mode = Some(
+                    src.metadata()
+                        .with_context(|| format!("stat {}", probe.path.display()))?
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                );
+                #[cfg(not(unix))]
+                let src_ordinary_mode: Option<u32> = None;
+
+                // Stage privately (0600 inside 0700 dir) and preserve the opened source's
+                // ordinary permission bits when creating a new output.
+                let staging = StagingOutput::new(output_path)?;
                 let mut copied = 0_u64;
                 {
+                    let mut tmp_file = staging.create_file(true)?;
                     let mut out = BufWriter::new(&mut tmp_file);
                     let mut buf = [0_u8; 64 * 1024];
                     loop {
@@ -91,20 +106,19 @@ where
                                 Bytes(copied).format_detailed()
                             );
                         }
-                        out.write_all(&buf[..n])
-                            .with_context(|| format!("write temp {}", guard.path().display()))?;
+                        out.write_all(&buf[..n]).with_context(|| {
+                            format!("write temp {}", staging.staged_path().display())
+                        })?;
                     }
-                    out.flush()
-                        .with_context(|| format!("flush temp {}", guard.path().display()))?;
+                    out.flush().with_context(|| {
+                        format!("flush temp {}", staging.staged_path().display())
+                    })?;
+                    drop(out);
+                    tmp_file.sync_all().with_context(|| {
+                        format!("sync temp {}", staging.staged_path().display())
+                    })?;
                 }
-                tmp_file
-                    .sync_all()
-                    .with_context(|| format!("sync temp {}", guard.path().display()))?;
-                drop(tmp_file);
-                if cancel.load(Ordering::Relaxed) {
-                    bail!("operation cancelled");
-                }
-                publish_temp_file(&mut guard, output_path, overwrite)?;
+                staging.publish(overwrite, src_ordinary_mode, Some(cancel))?;
                 return Ok(EncodeOutcome {
                     output_path: output_path.to_path_buf(),
                     input_bytes: Bytes(copied),
@@ -160,8 +174,7 @@ fn execute_stream_copy<F>(
 where
     F: FnMut(ProgressUpdate),
 {
-    let tmp = sibling_temp_path(output_path)?;
-    let mut guard = TempFileGuard::new(tmp);
+    let staging = StagingOutput::new(output_path)?;
 
     let ext = output_path
         .extension()
@@ -193,13 +206,11 @@ where
     if matches!(ext.as_str(), "mp4" | "m4a" | "mov") {
         args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
     }
-    args.push(guard.path().to_string_lossy().into_owned());
+    args.push(staging.staged_path().to_string_lossy().into_owned());
 
     run_ffmpeg_with_progress(&args, plan.duration.as_f64(), 1, 1, cancel, on_progress)?;
 
-    let out_bytes = fs::metadata(guard.path())
-        .context("stat stream-copy output")?
-        .len();
+    let out_bytes = staging.staged_len()?;
     if let Some(target) = plan.target_size
         && out_bytes > target.as_u64()
     {
@@ -210,7 +221,7 @@ where
         );
     }
 
-    publish_temp_file(&mut guard, output_path, overwrite)?;
+    staging.publish(overwrite, None, Some(cancel))?;
     Ok(EncodeOutcome {
         output_path: output_path.to_path_buf(),
         input_bytes: probe.file_size(),
@@ -233,8 +244,7 @@ fn execute_video<F>(
 where
     F: FnMut(ProgressUpdate),
 {
-    let tmp = sibling_temp_path(output_path)?;
-    let mut guard = TempFileGuard::new(tmp);
+    let staging = StagingOutput::new(output_path)?;
     let pass_dir = TempDir::new().context("create temp dir for ffmpeg 2-pass logs")?;
 
     let mut cur_plan = plan.clone();
@@ -258,7 +268,8 @@ where
                 )?;
                 pass1_done = true;
             }
-            let p2_args = build_video_pass2_args(probe, &cur_plan, &log_prefix, guard.path());
+            let p2_args =
+                build_video_pass2_args(probe, &cur_plan, &log_prefix, staging.staged_path());
             run_ffmpeg_with_progress(
                 &p2_args,
                 cur_plan.duration.as_f64(),
@@ -268,7 +279,7 @@ where
                 &mut *on_progress,
             )?;
         } else {
-            let args = build_video_single_pass_args(probe, &cur_plan, guard.path());
+            let args = build_video_single_pass_args(probe, &cur_plan, staging.staged_path());
             run_ffmpeg_with_progress(
                 &args,
                 cur_plan.duration.as_f64(),
@@ -279,13 +290,11 @@ where
             )?;
         }
 
-        let actual = fs::metadata(guard.path())
-            .context("stat encoded video temp file")?
-            .len();
+        let actual = staging.staged_len()?;
         smallest_seen = Some(smallest_seen.map_or(actual, |s| s.min(actual)));
 
         let Some(target) = cur_plan.target_size else {
-            publish_temp_file(&mut guard, output_path, overwrite)?;
+            staging.publish(overwrite, None, Some(cancel))?;
             return Ok(EncodeOutcome {
                 output_path: output_path.to_path_buf(),
                 input_bytes: probe.file_size(),
@@ -298,7 +307,7 @@ where
         };
 
         if actual <= target.as_u64() {
-            publish_temp_file(&mut guard, output_path, overwrite)?;
+            staging.publish(overwrite, None, Some(cancel))?;
             let mut notes = Vec::new();
             if fell_back_to_software {
                 notes.push(
@@ -563,7 +572,9 @@ fn build_video_single_pass_args(
     args
 }
 
-/// Map subtitle streams compatible with `ext` alongside explicit video/audio maps.
+/// Map subtitle streams compatible with `ext` alongside explicit video/audio maps, converting
+/// incompatible text subtitle codecs per track during transcoding and skipping unsupported ones
+/// in stream-copy mode.
 fn push_compatible_subtitle_maps(
     args: &mut Vec<String>,
     subtitles: &[SubtitleStreamInfo],
@@ -579,37 +590,64 @@ fn push_compatible_subtitle_maps(
             "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text"
         )
     };
-    let mut mapped_any = false;
-    let mut need_mov_text_transcode = false;
+    let is_mkv_native_sub = |codec: &str| {
+        matches!(
+            codec,
+            "subrip"
+                | "srt"
+                | "ass"
+                | "ssa"
+                | "webvtt"
+                | "dvd_subtitle"
+                | "hdmv_pgs_subtitle"
+                | "dvb_subtitle"
+                | "arib_caption"
+        )
+    };
+    let mut out_sub_idx = 0_usize;
+    let mut per_track_codecs: Vec<(usize, &'static str)> = Vec::new();
     for sub in subtitles {
         let codec = sub.codec_name.as_str();
-        let ok = match ext {
-            "mkv" | "mka" | "mks" => true,
-            "mp4" | "m4v" | "mov" => {
-                if codec == "mov_text" {
-                    true
+        let target_codec: Option<&'static str> = match ext {
+            "mkv" | "mka" | "mks" => {
+                if is_mkv_native_sub(codec) {
+                    Some("copy")
                 } else if !stream_copy_only && is_text_sub(codec) {
-                    need_mov_text_transcode = true;
-                    true
+                    Some("srt")
                 } else {
-                    false
+                    None
                 }
             }
-            "webm" => codec == "webvtt",
-            _ => false,
+            "mp4" | "m4v" | "mov" => {
+                if codec == "mov_text" {
+                    Some("copy")
+                } else if !stream_copy_only && is_text_sub(codec) {
+                    Some("mov_text")
+                } else {
+                    None
+                }
+            }
+            "webm" => {
+                if codec == "webvtt" {
+                    Some("copy")
+                } else if !stream_copy_only && is_text_sub(codec) {
+                    Some("webvtt")
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        if ok {
+        if let Some(sub_codec) = target_codec {
             args.extend(["-map".to_owned(), format!("0:{}", sub.index)]);
-            mapped_any = true;
+            if !stream_copy_only {
+                per_track_codecs.push((out_sub_idx, sub_codec));
+            }
+            out_sub_idx += 1;
         }
     }
-    if mapped_any && !stream_copy_only {
-        let sub_codec = if need_mov_text_transcode {
-            "mov_text"
-        } else {
-            "copy"
-        };
-        args.extend(["-c:s".to_owned(), sub_codec.to_owned()]);
+    for (idx, sub_codec) in per_track_codecs {
+        args.extend([format!("-c:s:{idx}"), sub_codec.to_owned()]);
     }
 }
 
@@ -663,8 +701,7 @@ fn execute_audio<F>(
 where
     F: FnMut(ProgressUpdate),
 {
-    let tmp = sibling_temp_path(output_path)?;
-    let mut guard = TempFileGuard::new(tmp);
+    let staging = StagingOutput::new(output_path)?;
     let mut cur_bitrate = plan.bitrate;
     let mut retries = 0_usize;
 
@@ -702,7 +739,7 @@ where
         if matches!(audio_ext.as_str(), "m4a" | "mp4" | "mov") {
             args.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
         }
-        args.push(guard.path().to_string_lossy().into_owned());
+        args.push(staging.staged_path().to_string_lossy().into_owned());
 
         run_ffmpeg_with_progress(
             &args,
@@ -713,9 +750,7 @@ where
             &mut *on_progress,
         )?;
 
-        let actual = fs::metadata(guard.path())
-            .context("stat encoded audio temp file")?
-            .len();
+        let actual = staging.staged_len()?;
         if let Some(target) = plan.target_size
             && actual > target.as_u64()
         {
@@ -733,7 +768,7 @@ where
             );
         }
 
-        publish_temp_file(&mut guard, output_path, overwrite)?;
+        staging.publish(overwrite, None, Some(cancel))?;
         return Ok(EncodeOutcome {
             output_path: output_path.to_path_buf(),
             input_bytes: probe.file_size(),
