@@ -11,8 +11,24 @@ use crate::config::{ArchiveFormat, Config};
 use crate::units::Bytes;
 
 /// Actions emitted by Archive Pack UI.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct PackUiActions {
+    /// Edited manual input path.
+    pub add_path_text: Option<String>,
+    /// Chosen archive format.
+    pub format: Option<ArchiveFormat>,
+    /// Chosen compression level.
+    pub level: Option<u32>,
+    /// Edited destination archive.
+    pub output_path_text: Option<String>,
+    /// Whether to overwrite an existing archive.
+    pub overwrite: Option<bool>,
+    /// Path submitted from the manual input.
+    pub manual_input: Option<PathBuf>,
+    /// Index of the input to remove.
+    pub remove_input: Option<usize>,
+    /// Clear the input list.
+    pub clear_inputs: bool,
     /// Open multi-file picker.
     pub add_files: bool,
     /// Open folder picker.
@@ -91,8 +107,14 @@ impl ArchivePackWorkspace {
     }
 
     /// Render the Archive Pack workspace.
-    pub fn ui(&mut self, ui: &mut egui::Ui, job_progress: Option<(f32, &str)>) -> PackUiActions {
+    pub fn ui(&self, ui: &mut egui::Ui, job_progress: Option<(f32, &str)>) -> PackUiActions {
         let mut actions = PackUiActions::default();
+
+        let mut format = self.format;
+        let mut level = self.level;
+        let mut output_path_text = self.output_path_text.clone();
+        let mut overwrite = self.overwrite;
+        let mut add_path_text = self.add_path_text.clone();
 
         egui::Panel::right("clamp_pack_sidebar")
             .resizable(true)
@@ -107,28 +129,17 @@ impl ArchivePackWorkspace {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Format:");
-                    if ui
-                        .selectable_value(&mut self.format, ArchiveFormat::Zip, ".zip")
-                        .changed()
-                        && !self.inputs.is_empty()
-                    {
-                        self.output_path_text = default_pack_output_path(&self.inputs, self.format)
-                            .to_string_lossy()
-                            .into_owned();
-                    }
-                    if ui
-                        .selectable_value(&mut self.format, ArchiveFormat::TarGz, ".tar.gz")
-                        .changed()
-                        && !self.inputs.is_empty()
-                    {
-                        self.output_path_text = default_pack_output_path(&self.inputs, self.format)
+                    ui.selectable_value(&mut format, ArchiveFormat::Zip, ".zip");
+                    ui.selectable_value(&mut format, ArchiveFormat::TarGz, ".tar.gz");
+                    if format != self.format && !self.inputs.is_empty() {
+                        output_path_text = default_pack_output_path(&self.inputs, format)
                             .to_string_lossy()
                             .into_owned();
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Level:");
-                    ui.add(egui::Slider::new(&mut self.level, 0..=9));
+                    ui.add(egui::Slider::new(&mut level, 0..=9));
                 });
 
                 ui.add_space(8.0);
@@ -158,14 +169,14 @@ impl ArchivePackWorkspace {
                 );
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.output_path_text)
+                        egui::TextEdit::singleline(&mut output_path_text)
                             .desired_width((ui.available_width() - 68.0).max(120.0)),
                     );
                     if ui.button("Save...").clicked() {
                         actions.browse_output = true;
                     }
                 });
-                ui.checkbox(&mut self.overwrite, "Allow overwriting destination");
+                ui.checkbox(&mut overwrite, "Allow overwriting destination");
 
                 ui.add_space(10.0);
                 if let Some((frac, label)) = job_progress {
@@ -175,7 +186,7 @@ impl ArchivePackWorkspace {
                         actions.cancel_job = true;
                     }
                 } else {
-                    let ready = !self.inputs.is_empty() && !self.output_path_text.trim().is_empty();
+                    let ready = !self.inputs.is_empty() && !output_path_text.trim().is_empty();
                     if ui
                         .add_enabled(
                             ready,
@@ -198,27 +209,24 @@ impl ArchivePackWorkspace {
                     actions.add_folder = true;
                 }
                 if ui.button("Clear All").clicked() {
-                    self.inputs.clear();
-                    self.refresh_totals();
+                    actions.clear_inputs = true;
                 }
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.add_path_text)
+                    egui::TextEdit::singleline(&mut add_path_text)
                         .hint_text("Or type a file/folder path and press Add")
                         .desired_width((ui.available_width() - 64.0).max(140.0)),
                 );
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Add").clicked() || enter) && !self.add_path_text.trim().is_empty() {
-                    let p = PathBuf::from(self.add_path_text.trim());
-                    self.add_path_text.clear();
-                    self.add_paths([p]);
+                if (ui.button("Add").clicked() || enter) && !add_path_text.trim().is_empty() {
+                    actions.manual_input = Some(PathBuf::from(add_path_text.trim()));
+                    add_path_text.clear();
                 }
             });
 
             ui.add_space(8.0);
-            let mut remove_idx: Option<usize> = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if self.inputs.is_empty() {
                     ui.label(
@@ -237,25 +245,33 @@ impl ArchivePackWorkspace {
                         ui.label(path.to_string_lossy());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Remove").clicked() {
-                                remove_idx = Some(i);
+                                actions.remove_input = Some(i);
                             }
                         });
                     });
                 }
             });
-            if let Some(idx) = remove_idx {
-                self.inputs.remove(idx);
-                self.refresh_totals();
-            }
         });
 
+        actions.format = (format != self.format).then_some(format);
+        actions.level = (level != self.level).then_some(level);
+        actions.output_path_text =
+            (output_path_text != self.output_path_text).then_some(output_path_text);
+        actions.overwrite = (overwrite != self.overwrite).then_some(overwrite);
+        actions.add_path_text = (add_path_text != self.add_path_text).then_some(add_path_text);
         actions
     }
 }
 
 /// Actions emitted by Archive Extract UI.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct ExtractUiActions {
+    /// Edited destination directory.
+    pub dest_dir_text: Option<String>,
+    /// Edited unpacked size limit.
+    pub max_size_text: Option<String>,
+    /// Whether to overwrite an existing file.
+    pub overwrite: Option<bool>,
     /// Open archive file picker.
     pub browse_archive: bool,
     /// Open destination folder picker.
@@ -300,7 +316,7 @@ impl ArchiveExtractWorkspace {
     }
 
     /// Render the Archive Extract workspace.
-    pub fn ui(&mut self, ui: &mut egui::Ui, job_progress: Option<(f32, &str)>) -> ExtractUiActions {
+    pub fn ui(&self, ui: &mut egui::Ui, job_progress: Option<(f32, &str)>) -> ExtractUiActions {
         let mut actions = ExtractUiActions::default();
 
         let Some(listing) = &self.listing else {
@@ -320,6 +336,10 @@ impl ArchiveExtractWorkspace {
             });
             return actions;
         };
+
+        let mut dest_dir_text = self.dest_dir_text.clone();
+        let mut max_size_text = self.max_size_text.clone();
+        let mut overwrite = self.overwrite;
 
         egui::Panel::right("clamp_extract_sidebar")
             .resizable(true)
@@ -364,7 +384,7 @@ impl ArchiveExtractWorkspace {
                 );
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.dest_dir_text)
+                        egui::TextEdit::singleline(&mut dest_dir_text)
                             .desired_width((ui.available_width() - 74.0).max(120.0)),
                     );
                     if ui.button("Folder...").clicked() {
@@ -373,9 +393,9 @@ impl ArchiveExtractWorkspace {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Max unpacked:");
-                    ui.add(egui::TextEdit::singleline(&mut self.max_size_text).desired_width(90.0));
+                    ui.add(egui::TextEdit::singleline(&mut max_size_text).desired_width(90.0));
                 });
-                ui.checkbox(&mut self.overwrite, "Allow overwriting existing files");
+                ui.checkbox(&mut overwrite, "Allow overwriting existing files");
 
                 ui.add_space(10.0);
                 if let Some((frac, label)) = job_progress {
@@ -424,6 +444,9 @@ impl ArchiveExtractWorkspace {
             });
         });
 
+        actions.dest_dir_text = (dest_dir_text != self.dest_dir_text).then_some(dest_dir_text);
+        actions.max_size_text = (max_size_text != self.max_size_text).then_some(max_size_text);
+        actions.overwrite = (overwrite != self.overwrite).then_some(overwrite);
         actions
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "clamp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 description = "CLI and GUI media compressor, trimmer, and archiver targeting exact file sizes"
@@ -11,7 +11,9 @@ repository = "https://github.com/grunclepug/clamp"
 unsafe_code = "forbid"
 
 [lints.clippy]
-all = { level = "warn", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "warn"
 
 [features]
 default = ["gui"]

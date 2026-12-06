@@ -32,7 +32,7 @@ cd clamp
 make build
 ```
 
-For a headless CLI-only binary without Vulkan, windowing, or audio dependencies:
+For a CLI-only binary without Vulkan, windowing, or audio dependencies:
 
 ```sh
 make build-cli
@@ -51,6 +51,16 @@ Launch the desktop GUI (or preload a file/folder):
 ```sh
 clamp
 clamp --gui clip.mp4
+```
+
+To render the starting GUI without a window or audio device, use a GUI build with
+Mesa's lavapipe Vulkan driver. `--headless` prints the GUI state to stdout and
+can write the final frame to a new PNG. It renders three frames by default and
+opens user preferences read-only.
+
+```sh
+clamp --headless
+clamp --headless=start.png --headless-frames 5
 ```
 
 Compress or trim media from the CLI (top-level shorthand or explicit `compress` subcommand):
@@ -91,7 +101,7 @@ clamp probe clip.mp4 --json
 
 ### Configuration
 
-Settings and reusable presets live in `$XDG_CONFIG_HOME/clamp/config.toml` (fallback `~/.config/clamp/config.toml`) and can be edited directly or from the GUI Settings drawer.
+Settings and reusable presets live in `$XDG_CONFIG_HOME/clamp/config.toml` (fallback `~/.config/clamp/config.toml`) and can be edited directly or from the GUI Settings drawer. Unknown keys cause a startup error that identifies the offending field.
 
 | Variable | Flag | Default | Description |
 | --- | --- | --- | --- |
@@ -117,8 +127,15 @@ Settings and reusable presets live in `$XDG_CONFIG_HOME/clamp/config.toml` (fall
 * `make test`: run unit, doc, integration, headless lavapipe GUI, and `--no-default-features` tests.
 * `make lint`: run `clippy` with `-D warnings` for both default and `--no-default-features` builds.
 * `make fmt`: format all Rust source files with `cargo fmt`.
-* `make build`: build the release binary (`make build-cli` for headless CLI-only).
+* `make fmt-check` checks formatting without modifying files.
+* `make vuln` audits `Cargo.lock` against RustSec (requires `cargo-audit`).
+* `make ci` runs the format check, Clippy, tests, and audit.
+* `make build`: build the release binary (`make build-cli` for the CLI-only build).
 * `make clean`: remove build artifacts.
+
+The audit reports the unmaintained `paste` macro crate. It appears in the lockfile
+through `image`'s optional AVIF encoder. The features used by clamp omit that
+encoder. RustSec lists no fixed release. [RUSTSEC-2024-0436](https://rustsec.org/advisories/RUSTSEC-2024-0436.html)
 
 ## Contributing
 
