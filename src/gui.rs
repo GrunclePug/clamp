@@ -1220,3 +1220,76 @@ pub fn apply_theme(ctx: &egui::Context) {
         .insert(TextStyle::Button, FontId::proportional(12.0));
     ctx.set_global_style(style);
 }
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<Event>) -> FullOutput {
+        let mut output = app.frame(
+            ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            },
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, label: &str) {
+        let output = frame(app, ctx, Vec::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("could not find {label:?} in the rendered GUI"));
+        frame(app, ctx, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                app,
+                ctx,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_widgets_update_app_state() {
+        let mut app = App::new(Config::default(), true);
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+
+        for (tab, mode) in [
+            ("Archive Pack", WorkspaceMode::ArchivePack),
+            ("Archive Extract", WorkspaceMode::ArchiveExtract),
+        ] {
+            click(&mut app, &ctx, tab);
+            assert_eq!(app.mode, mode);
+        }
+
+        click(&mut app, &ctx, "Type or paste file/folder path...");
+        frame(&mut app, &ctx, vec![Event::Text("clip.mp4".to_owned())]);
+        assert_eq!(app.top_path_text, "clip.mp4");
+
+        let dir = TempDir::new().unwrap();
+        app.update(Msg::OpenPath(dir.path().to_owned()));
+        assert_eq!(app.pack.inputs.len(), 1);
+        click(&mut app, &ctx, "Remove");
+        assert!(app.pack.inputs.is_empty());
+    }
+}

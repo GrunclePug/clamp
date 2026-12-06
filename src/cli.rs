@@ -41,7 +41,7 @@ pub struct Cli {
 
     /// Render the GUI on lavapipe without a window and print its state (optionally save a PNG).
     #[cfg(feature = "gui")]
-    #[arg(long, value_name = "PNG", conflicts_with_all = ["gui", "MediaArgs"])]
+    #[arg(long, value_name = "PNG", require_equals = true, conflicts_with_all = ["gui", "MediaArgs"])]
     pub headless: Option<Option<PathBuf>>,
 
     /// Number of frames to render in headless mode.

@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
@@ -51,7 +51,7 @@ pub struct GpuContext {
 impl GpuContext {
     /// Create a headless Vulkan context on lavapipe or return an error if it is unavailable.
     pub fn new_headless() -> Result<Self> {
-        let _init = GPU_INIT.lock().expect("Vulkan init mutex poisoned");
+        let _init = GPU_INIT.lock().unwrap_or_else(PoisonError::into_inner);
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(desc);
@@ -77,7 +77,7 @@ impl GpuContext {
         surface: &wgpu::Surface<'_>,
         force_fallback: bool,
     ) -> Result<Self> {
-        let _init = GPU_INIT.lock().expect("Vulkan init mutex poisoned");
+        let _init = GPU_INIT.lock().unwrap_or_else(PoisonError::into_inner);
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: if force_fallback {
                 wgpu::PowerPreference::LowPower

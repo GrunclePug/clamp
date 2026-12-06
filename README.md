@@ -32,7 +32,7 @@ cd clamp
 make build
 ```
 
-For a headless CLI-only binary without Vulkan, windowing, or audio dependencies:
+For a CLI-only binary without Vulkan, windowing, or audio dependencies:
 
 ```sh
 make build-cli
@@ -60,7 +60,7 @@ opens user preferences read-only.
 
 ```sh
 clamp --headless
-clamp --headless start.png --headless-frames 5
+clamp --headless=start.png --headless-frames 5
 ```
 
 Compress or trim media from the CLI (top-level shorthand or explicit `compress` subcommand):
@@ -130,7 +130,7 @@ Settings and reusable presets live in `$XDG_CONFIG_HOME/clamp/config.toml` (fall
 * `make fmt-check` checks formatting without modifying files.
 * `make vuln` audits `Cargo.lock` against RustSec (requires `cargo-audit`).
 * `make ci` runs the format check, Clippy, tests, and audit.
-* `make build`: build the release binary (`make build-cli` for headless CLI-only).
+* `make build`: build the release binary (`make build-cli` for the CLI-only build).
 * `make clean`: remove build artifacts.
 
 The audit reports the unmaintained `paste` macro crate. It appears in the lockfile

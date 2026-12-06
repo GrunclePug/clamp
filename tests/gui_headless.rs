@@ -3,6 +3,7 @@
 
 #![cfg(feature = "gui")]
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -247,15 +248,16 @@ fn gui_auto_output_path_tracks_format_and_wake_callback_fires() {
 }
 
 #[test]
-fn headless_cli_creates_repeatable_png_and_state_without_saving_config() {
+fn headless_cli_creates_repeatable_png_and_state() {
     let dir = TempDir::new().unwrap();
     let config = dir.path().join("clamp/config.toml");
     let first_png = dir.path().join("first.png");
     let second_png = dir.path().join("second.png");
     let run = |png: &Path| {
+        let mut flag = OsString::from("--headless=");
+        flag.push(png);
         let output = Command::new(env!("CARGO_BIN_EXE_clamp"))
-            .arg("--headless")
-            .arg(png)
+            .arg(flag)
             .args(["--headless-frames", "3"])
             .env("XDG_CONFIG_HOME", dir.path())
             .env_remove("DISPLAY")
@@ -270,11 +272,10 @@ fn headless_cli_creates_repeatable_png_and_state_without_saving_config() {
         output.stdout
     };
 
-    let first_state = run(&first_png);
-    assert!(!config.exists());
     fs::create_dir(config.parent().unwrap()).unwrap();
     let prefs = b"[defaults]\narchive_level = 4\n";
     fs::write(&config, prefs).unwrap();
+    let first_state = run(&first_png);
     let second_state = run(&second_png);
     assert_eq!(fs::read(&config).unwrap(), prefs);
 
@@ -285,4 +286,53 @@ fn headless_cli_creates_repeatable_png_and_state_without_saving_config() {
             .starts_with("mode=Media\n")
     );
     assert_eq!(fs::read(first_png).unwrap(), fs::read(second_png).unwrap());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_clamp"))
+        .args(["--headless", "clip.mp4"])
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!dir.path().join("clip.mp4").exists());
+}
+
+#[test]
+fn headless_save_settings_leaves_config_untouched() {
+    const CHILD_CONFIG: &str = "CLAMP_TEST_HEADLESS_SAVE_CONFIG";
+    if let Some(path) = std::env::var_os(CHILD_CONFIG) {
+        let path = std::path::PathBuf::from(path);
+        assert_eq!(path, Config::default_path().unwrap());
+        assert!(path.with_file_name("headless-save-test").is_file());
+        let config = Config::load_default().unwrap();
+        assert_eq!(config.defaults.archive_level, 4);
+        let mut app = App::new(config, true);
+        app.update(Msg::EditDefaults(clamp::config::DefaultsConfig {
+            archive_level: 9,
+            ..Default::default()
+        }));
+        app.update(Msg::SaveSettings);
+        return;
+    }
+
+    // Isolate the user's real preferences even if saving in headless mode regresses.
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("clamp/config.toml");
+    fs::create_dir(config.parent().unwrap()).unwrap();
+    fs::write(config.with_file_name("headless-save-test"), b"").unwrap();
+    let prefs = b"[defaults]\narchive_level = 4\n";
+    fs::write(&config, prefs).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "headless_save_settings_leaves_config_untouched"])
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env(CHILD_CONFIG, &config)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    assert_eq!(fs::read(config).unwrap(), prefs);
 }
