@@ -1,6 +1,8 @@
 //! Command-line interface definitions (hybrid shorthand + subcommands) and headless execution.
 
 use std::io::{self, Write};
+#[cfg(feature = "gui")]
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -36,6 +38,16 @@ pub struct Cli {
     /// Launch the GUI (optionally preloading a file or folder).
     #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
     pub gui: Option<String>,
+
+    /// Render the GUI on lavapipe without a window and print its state (optionally save a PNG).
+    #[cfg(feature = "gui")]
+    #[arg(long, value_name = "PNG", conflicts_with_all = ["gui", "MediaArgs"])]
+    pub headless: Option<Option<PathBuf>>,
+
+    /// Number of frames to render in headless mode.
+    #[cfg(feature = "gui")]
+    #[arg(long, value_name = "N", requires = "headless", default_value = "3")]
+    pub headless_frames: NonZeroU32,
 
     /// Explicit subcommand (`compress`, `pack`, `extract`, `probe`).
     #[command(subcommand)]

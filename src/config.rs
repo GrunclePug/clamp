@@ -217,7 +217,7 @@ impl ArchiveFormat {
 
 /// Top-level persisted configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Schema version (must equal [`SCHEMA_VERSION`]).
     pub schema_version: u32,
@@ -231,7 +231,7 @@ pub struct Config {
 
 /// Default encoding and archive settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DefaultsConfig {
     /// Default video codec.
     pub video_codec: VideoCodec,
@@ -253,7 +253,7 @@ pub struct DefaultsConfig {
 
 /// Preview player and timeline settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PreviewConfig {
     /// Maximum preview vertical resolution in pixels (`0` = native).
     pub max_height: u32,
@@ -271,6 +271,7 @@ pub struct PreviewConfig {
 
 /// Reusable compression preset stored under `[presets.<name>]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PresetConfig {
     /// Target file size string (e.g. `"10MB"`, `"20MB"`, `"50MB"`).
     pub size: String,
@@ -512,5 +513,28 @@ mod tests {
         let mut cfg = Config::default();
         cfg.presets.get_mut("discord").unwrap().size = "bogus".to_owned();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn startup_loader_rejects_unknown_keys_at_every_level() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let cases = [
+            ("schema_versoin = 1", "schema_versoin"),
+            ("[defaults]\nvideo_code = 'h264'", "video_code"),
+            ("[preview]\nmax_frps = 30", "max_frps"),
+            (
+                "[presets.custom]\nsize = '12MB'\nmax_heigt = 720",
+                "max_heigt",
+            ),
+        ];
+        for (raw, key) in cases {
+            fs::write(&path, raw).unwrap();
+            let error = Config::load_from(&path).unwrap_err();
+            let detail = format!("{error:#}");
+            assert!(detail.contains("parse TOML config"), "{detail}");
+            assert!(detail.contains("unknown field"), "{detail}");
+            assert!(detail.contains(key), "{detail}");
+        }
     }
 }

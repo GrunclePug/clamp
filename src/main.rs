@@ -16,6 +16,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = Config::load_default()?;
 
+    #[cfg(feature = "gui")]
+    if let Some(png_path) = &cli.headless {
+        let state = clamp::gui::headless::run(cfg, cli.headless_frames.get(), png_path.as_deref())?;
+        print!("{state}");
+        return Ok(());
+    }
+
     if should_launch_gui(&cli) {
         #[cfg(feature = "gui")]
         {

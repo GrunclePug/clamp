@@ -6,18 +6,22 @@ use std::time::Instant;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Vec2};
 
 use crate::config::{AudioCodec, Config, HwBackend, ImageFormat, VideoCodec};
-use crate::gui::timeline::TimelineState;
+use crate::gui::timeline::{TimelineEvents, TimelineState};
 use crate::plan::{CompressRequest, MediaPlan, format_plan_summary, plan_media};
 use crate::probe::{MediaKind, ProbeResult, nearest_keyframe_before, probe_hw_encoder};
 use crate::units::{BitsPerSec, Bytes, Fps, ResolutionSpec, Seconds};
 
-/// Actions bubbled from the media panel up to [`crate::gui::ClampApp`].
-#[derive(Debug, Default)]
+/// Actions bubbled from the media panel up to [`crate::gui::App`].
+#[derive(Debug, Default, PartialEq)]
 pub struct MediaUiActions {
     /// Toggle play/pause.
     pub toggle_play: bool,
-    /// Immediate scrub decode requested (after debounce).
-    pub scrub_to: Option<f64>,
+    /// Timeline positions and scrub intent for this frame.
+    pub timeline: Option<TimelineEvents>,
+    /// Edited workspace options.
+    pub settings: Option<MediaSettings>,
+    /// Whether a planning option changed.
+    pub plan_changed: bool,
     /// Start encoding job with current plan and output path.
     pub start_encode: bool,
     /// Cancel active encoding job.
@@ -43,7 +47,18 @@ pub struct MediaWorkspace {
     /// Pending debounced scrub timestamp + wall-clock deadline.
     pub pending_scrub: Option<(f64, Instant)>,
 
-    // Controls
+    /// Editable encoding and playback settings.
+    pub settings: MediaSettings,
+
+    /// Cached live plan computed from current controls.
+    pub live_plan: Option<Result<MediaPlan, String>>,
+    /// True when plan needs recomputation.
+    pub plan_dirty: bool,
+}
+
+/// Editable Media workspace options.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaSettings {
     /// Target size text input (e.g. `10MB`, `20MB`, or empty for unbudgeted).
     pub target_size_text: String,
     /// Output path text input.
@@ -90,11 +105,6 @@ pub struct MediaWorkspace {
     pub muted: bool,
     /// Playback volume (`0.0..=2.0`).
     pub volume: f32,
-
-    /// Cached live plan computed from current controls.
-    pub live_plan: Option<Result<MediaPlan, String>>,
-    /// True when plan needs recomputation.
-    pub plan_dirty: bool,
 }
 
 impl MediaWorkspace {
@@ -106,29 +116,31 @@ impl MediaWorkspace {
             preview_dims: (0, 0),
             timeline: TimelineState::default(),
             pending_scrub: None,
-            target_size_text: "20MB".to_owned(),
-            output_path_text: String::new(),
-            output_path_custom: false,
-            overwrite_output: false,
-            force_encode: false,
-            lossless_copy: false,
-            video_codec: None,
-            resolution_text: String::new(),
-            fps_text: String::new(),
-            max_fps_text: String::new(),
-            hw_encode: cfg.defaults.hw_encode,
-            hw_backend: cfg.defaults.hw_backend,
-            audio_codec: None,
-            audio_bitrate_text: String::new(),
-            mono: false,
-            no_audio: false,
-            image_format: None,
-            auto_format: false,
-            quality_floor: cfg.defaults.image_quality_floor,
-            keep_metadata: !cfg.defaults.strip_metadata,
-            loop_trim: cfg.preview.loop_trim,
-            muted: false,
-            volume: cfg.preview.volume,
+            settings: MediaSettings {
+                target_size_text: "20MB".to_owned(),
+                output_path_text: String::new(),
+                output_path_custom: false,
+                overwrite_output: false,
+                force_encode: false,
+                lossless_copy: false,
+                video_codec: None,
+                resolution_text: String::new(),
+                fps_text: String::new(),
+                max_fps_text: String::new(),
+                hw_encode: cfg.defaults.hw_encode,
+                hw_backend: cfg.defaults.hw_backend,
+                audio_codec: None,
+                audio_bitrate_text: String::new(),
+                mono: false,
+                no_audio: false,
+                image_format: None,
+                auto_format: false,
+                quality_floor: cfg.defaults.image_quality_floor,
+                keep_metadata: !cfg.defaults.strip_metadata,
+                loop_trim: cfg.preview.loop_trim,
+                muted: false,
+                volume: cfg.preview.volume,
+            },
             live_plan: None,
             plan_dirty: false,
         }
@@ -139,58 +151,63 @@ impl MediaWorkspace {
         self.preview_texture = None;
         self.preview_dims = (0, 0);
         self.pending_scrub = None;
-        self.lossless_copy = false;
-        self.image_format = None;
+        self.settings.lossless_copy = false;
+        self.settings.image_format = None;
         if let Some(dur) = probe.duration_secs {
             self.timeline.reset(dur, cfg.preview.filmstrip_frames);
         } else {
             self.timeline = TimelineState::default();
         }
         self.probe = Some(probe);
-        self.output_path_custom = false;
-        self.output_path_text.clear();
+        self.settings.output_path_custom = false;
+        self.settings.output_path_text.clear();
         self.plan_dirty = true;
         self.recompute_plan(cfg);
     }
 
     /// Build a [`CompressRequest`] from the current UI fields.
     pub fn build_request(&self) -> Result<CompressRequest, String> {
-        let target_size = if self.target_size_text.trim().is_empty() {
-            None
-        } else {
-            Some(Bytes::parse(&self.target_size_text).map_err(|e| format!("target size: {e}"))?)
-        };
-        let resolution = if self.resolution_text.trim().is_empty() {
+        let target_size = if self.settings.target_size_text.trim().is_empty() {
             None
         } else {
             Some(
-                ResolutionSpec::parse(&self.resolution_text)
+                Bytes::parse(&self.settings.target_size_text)
+                    .map_err(|e| format!("target size: {e}"))?,
+            )
+        };
+        let resolution = if self.settings.resolution_text.trim().is_empty() {
+            None
+        } else {
+            Some(
+                ResolutionSpec::parse(&self.settings.resolution_text)
                     .map_err(|e| format!("resolution: {e}"))?,
             )
         };
-        let fps = if self.fps_text.trim().is_empty() {
+        let fps = if self.settings.fps_text.trim().is_empty() {
             None
         } else {
             Some(
-                self.fps_text
+                self.settings
+                    .fps_text
                     .parse::<Fps>()
                     .map_err(|e| format!("fps: {e}"))?,
             )
         };
-        let max_fps = if self.max_fps_text.trim().is_empty() {
+        let max_fps = if self.settings.max_fps_text.trim().is_empty() {
             None
         } else {
             Some(
-                self.max_fps_text
+                self.settings
+                    .max_fps_text
                     .parse::<Fps>()
                     .map_err(|e| format!("max fps: {e}"))?,
             )
         };
-        let audio_bitrate = if self.audio_bitrate_text.trim().is_empty() {
+        let audio_bitrate = if self.settings.audio_bitrate_text.trim().is_empty() {
             None
         } else {
             Some(
-                BitsPerSec::parse(&self.audio_bitrate_text)
+                BitsPerSec::parse(&self.settings.audio_bitrate_text)
                     .map_err(|e| format!("audio bitrate: {e}"))?,
             )
         };
@@ -199,8 +216,8 @@ impl MediaWorkspace {
             && self.timeline.is_trimmed()
         {
             (
-                Some(Seconds(self.timeline.trim_start)),
-                Some(Seconds(self.timeline.trim_end)),
+                Some(Seconds(self.timeline.edit.trim_start)),
+                Some(Seconds(self.timeline.edit.trim_end)),
             )
         } else {
             (None, None)
@@ -210,23 +227,23 @@ impl MediaWorkspace {
             target_size,
             start,
             end,
-            copy: self.lossless_copy,
-            force: self.force_encode,
-            video_codec: self.video_codec,
+            copy: self.settings.lossless_copy,
+            force: self.settings.force_encode,
+            video_codec: self.settings.video_codec,
             resolution,
             fps,
             max_fps,
-            hw_encode: Some(self.hw_encode),
-            hw_backend: Some(self.hw_backend),
-            audio_codec: self.audio_codec,
+            hw_encode: Some(self.settings.hw_encode),
+            hw_backend: Some(self.settings.hw_backend),
+            audio_codec: self.settings.audio_codec,
             audio_bitrate,
-            mono: self.mono,
+            mono: self.settings.mono,
             sample_rate: None,
-            no_audio: self.no_audio,
-            image_format: self.image_format,
-            auto_format: self.auto_format,
-            quality_floor: Some(self.quality_floor),
-            keep_metadata: self.keep_metadata,
+            no_audio: self.settings.no_audio,
+            image_format: self.settings.image_format,
+            auto_format: self.settings.auto_format,
+            quality_floor: Some(self.settings.quality_floor),
+            keep_metadata: self.settings.keep_metadata,
         })
     }
 
@@ -244,34 +261,39 @@ impl MediaWorkspace {
                 return;
             }
         };
-        let hw = if self.hw_encode && probe.kind == MediaKind::Video {
-            let codec = self.video_codec.unwrap_or(cfg.defaults.video_codec);
-            probe_hw_encoder(codec, self.hw_backend)
+        let hw = if self.settings.hw_encode && probe.kind == MediaKind::Video {
+            let codec = self
+                .settings
+                .video_codec
+                .unwrap_or(cfg.defaults.video_codec);
+            probe_hw_encoder(codec, self.settings.hw_backend)
         } else {
             None
         };
-        let snapped = if self.lossless_copy && !self.timeline.keyframes.is_empty() {
-            nearest_keyframe_before(&self.timeline.keyframes, self.timeline.trim_start).map(Seconds)
+        let snapped = if self.settings.lossless_copy && !self.timeline.keyframes.is_empty() {
+            nearest_keyframe_before(&self.timeline.keyframes, self.timeline.edit.trim_start)
+                .map(Seconds)
         } else {
             None
         };
         let res = plan_media(probe, &req, cfg, hw, snapped).map_err(|e| e.to_string());
         // Always derive automatic output path from the active plan unless the user pinned one.
         if let Ok(plan) = &res
-            && (!self.output_path_custom || self.output_path_text.trim().is_empty())
+            && (!self.settings.output_path_custom
+                || self.settings.output_path_text.trim().is_empty())
         {
-            self.output_path_text = plan
+            self.settings.output_path_text = plan
                 .default_output_path(&probe.path)
                 .to_string_lossy()
                 .into_owned();
-            self.output_path_custom = false;
+            self.settings.output_path_custom = false;
         }
         self.live_plan = Some(res);
     }
 
     /// Render the Media workspace UI (preview stage + timeline + right control sidebar).
     pub fn ui(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         cfg: &Config,
         is_playing: bool,
@@ -303,6 +325,7 @@ impl MediaWorkspace {
             return actions;
         }
 
+        let mut settings = self.settings.clone();
         let probe_kind = self
             .probe
             .as_ref()
@@ -321,28 +344,42 @@ impl MediaWorkspace {
                 egui::ScrollArea::vertical()
                     .max_height(scroll_h)
                     .show(ui, |ui| {
-                        self.render_sidebar_top(ui, cfg, probe_kind);
+                        self.render_sidebar_top(
+                            ui,
+                            cfg,
+                            probe_kind,
+                            &mut settings,
+                            &mut actions.plan_changed,
+                        );
                     });
                 ui.separator();
-                self.render_sidebar_footer(ui, job_progress, &mut actions);
+                self.render_sidebar_footer(ui, job_progress, &mut settings, &mut actions);
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            self.render_stage(ui, probe_kind, has_duration, is_playing, &mut actions);
+            self.render_stage(
+                ui,
+                probe_kind,
+                has_duration,
+                is_playing,
+                &mut settings,
+                &mut actions,
+            );
         });
 
-        if self.plan_dirty {
-            self.recompute_plan(cfg);
+        if settings != self.settings {
+            actions.settings = Some(settings);
         }
         actions
     }
 
     fn render_stage(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         kind: MediaKind,
         has_duration: bool,
         is_playing: bool,
+        settings: &mut MediaSettings,
         actions: &mut MediaUiActions,
     ) {
         let total_avail_h = ui.available_height();
@@ -403,13 +440,13 @@ impl MediaWorkspace {
                 if ui.button(play_label).clicked() {
                     actions.toggle_play = true;
                 }
-                ui.checkbox(&mut self.loop_trim, "Loop trim");
-                if ui.checkbox(&mut self.muted, "Mute").changed() {
+                ui.checkbox(&mut settings.loop_trim, "Loop trim");
+                if ui.checkbox(&mut settings.muted, "Mute").changed() {
                     actions.audio_controls_changed = true;
                 }
                 ui.label("Vol");
                 if ui
-                    .add(egui::Slider::new(&mut self.volume, 0.0..=1.5).show_value(false))
+                    .add(egui::Slider::new(&mut settings.volume, 0.0..=1.5).show_value(false))
                     .changed()
                 {
                     actions.audio_controls_changed = true;
@@ -417,28 +454,26 @@ impl MediaWorkspace {
             });
 
             ui.add_space(4.0);
-            let snapped = if self.lossless_copy && !self.timeline.keyframes.is_empty() {
-                nearest_keyframe_before(&self.timeline.keyframes, self.timeline.trim_start)
+            let snapped = if settings.lossless_copy && !self.timeline.keyframes.is_empty() {
+                nearest_keyframe_before(&self.timeline.keyframes, self.timeline.edit.trim_start)
             } else {
                 None
             };
-            let tl_ev = self.timeline.ui(ui, self.lossless_copy, snapped);
-            if tl_ev.trim_changed {
-                self.plan_dirty = true;
-            }
-            if let Some(ts) = tl_ev.scrub_to {
-                if tl_ev.is_dragging {
-                    // Debounce exact-frame decode ~100ms while dragging; immediate thumbnail display.
-                    self.pending_scrub = Some((ts, Instant::now()));
-                } else {
-                    self.pending_scrub = None;
-                    actions.scrub_to = Some(ts);
-                }
+            let tl_ev = self.timeline.ui(ui, settings.lossless_copy, snapped);
+            if tl_ev.edit != self.timeline.edit || tl_ev.trim_changed || tl_ev.scrub_to.is_some() {
+                actions.timeline = Some(tl_ev);
             }
         }
     }
 
-    fn render_sidebar_top(&mut self, ui: &mut egui::Ui, cfg: &Config, kind: MediaKind) {
+    fn render_sidebar_top(
+        &self,
+        ui: &mut egui::Ui,
+        cfg: &Config,
+        kind: MediaKind,
+        settings: &mut MediaSettings,
+        plan_changed: &mut bool,
+    ) {
         ui.label(
             RichText::new("TARGET SIZE")
                 .size(10.5)
@@ -446,16 +481,16 @@ impl MediaWorkspace {
         );
         ui.horizontal(|ui| {
             let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.target_size_text)
+                egui::TextEdit::singleline(&mut settings.target_size_text)
                     .hint_text("e.g. 10MB, 20MB, 8MiB (blank = trim/default)")
                     .desired_width(170.0),
             );
             if resp.changed() {
-                self.plan_dirty = true;
+                *plan_changed = true;
             }
             if ui.small_button("Clear").clicked() {
-                self.target_size_text.clear();
-                self.plan_dirty = true;
+                settings.target_size_text.clear();
+                *plan_changed = true;
             }
         });
 
@@ -466,20 +501,20 @@ impl MediaWorkspace {
                     .small_button(format!("{name} ({})", preset.size))
                     .clicked()
                 {
-                    self.target_size_text = preset.size.clone();
+                    settings.target_size_text = preset.size.clone();
                     if let Some(vc) = preset.video_codec {
-                        self.video_codec = Some(vc);
+                        settings.video_codec = Some(vc);
                     }
                     if let Some(ac) = preset.audio_codec {
-                        self.audio_codec = Some(ac);
+                        settings.audio_codec = Some(ac);
                     }
                     if let Some(h) = preset.max_height {
-                        self.resolution_text = format!("{h}p");
+                        settings.resolution_text = format!("{h}p");
                     }
                     if let Some(f) = preset.max_fps {
-                        self.max_fps_text = format!("{f:.0}");
+                        settings.max_fps_text = format!("{f:.0}");
                     }
-                    self.plan_dirty = true;
+                    *plan_changed = true;
                 }
             }
         });
@@ -500,13 +535,13 @@ impl MediaWorkspace {
                 ui.add_space(4.0);
                 match (&self.probe, &self.live_plan) {
                     (Some(probe), Some(Ok(plan))) => {
-                        let out_p = if self.output_path_text.trim().is_empty() {
+                        let out_p = if settings.output_path_text.trim().is_empty() {
                             plan.default_output_path(&probe.path)
                         } else {
-                            PathBuf::from(&self.output_path_text)
+                            PathBuf::from(&settings.output_path_text)
                         };
                         let summary =
-                            format_plan_summary(probe, plan, &out_p, self.output_path_custom);
+                            format_plan_summary(probe, plan, &out_p, settings.output_path_custom);
                         ui.label(RichText::new(summary).monospace().size(11.0));
                     }
                     (_, Some(Err(msg))) => {
@@ -528,15 +563,15 @@ impl MediaWorkspace {
             .show(ui, |ui| {
                 if (kind == MediaKind::Video || kind == MediaKind::Audio)
                     && ui
-                        .checkbox(&mut self.lossless_copy, "Lossless trim only (-c copy)")
+                        .checkbox(&mut settings.lossless_copy, "Lossless trim only (-c copy)")
                         .changed()
                 {
-                    self.plan_dirty = true;
+                    *plan_changed = true;
                 }
-                if kind == MediaKind::Video && !self.lossless_copy {
+                if kind == MediaKind::Video && !settings.lossless_copy {
                     ui.horizontal(|ui| {
                         ui.label("Codec:");
-                        let cur = self.video_codec.unwrap_or(cfg.defaults.video_codec);
+                        let cur = settings.video_codec.unwrap_or(cfg.defaults.video_codec);
                         egui::ComboBox::from_id_salt("video_codec_combo")
                             .selected_text(cur.label())
                             .show_ui(ui, |ui| {
@@ -547,10 +582,14 @@ impl MediaWorkspace {
                                     VideoCodec::Vp9,
                                 ] {
                                     if ui
-                                        .selectable_value(&mut self.video_codec, Some(c), c.label())
+                                        .selectable_value(
+                                            &mut settings.video_codec,
+                                            Some(c),
+                                            c.label(),
+                                        )
                                         .changed()
                                     {
-                                        self.plan_dirty = true;
+                                        *plan_changed = true;
                                     }
                                 }
                             });
@@ -559,46 +598,46 @@ impl MediaWorkspace {
                         ui.label("Resolution:");
                         if ui
                             .add(
-                                egui::TextEdit::singleline(&mut self.resolution_text)
+                                egui::TextEdit::singleline(&mut settings.resolution_text)
                                     .hint_text("Auto (e.g. 720p)")
                                     .desired_width(110.0),
                             )
                             .changed()
                         {
-                            self.plan_dirty = true;
+                            *plan_changed = true;
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label("Pin FPS:");
                         if ui
                             .add(
-                                egui::TextEdit::singleline(&mut self.fps_text)
+                                egui::TextEdit::singleline(&mut settings.fps_text)
                                     .hint_text("Auto")
                                     .desired_width(52.0),
                             )
                             .changed()
                         {
-                            self.plan_dirty = true;
+                            *plan_changed = true;
                         }
                         ui.label("Max:");
                         if ui
                             .add(
-                                egui::TextEdit::singleline(&mut self.max_fps_text)
+                                egui::TextEdit::singleline(&mut settings.max_fps_text)
                                     .hint_text("Auto")
                                     .desired_width(52.0),
                             )
                             .changed()
                         {
-                            self.plan_dirty = true;
+                            *plan_changed = true;
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.checkbox(&mut self.hw_encode, "HW encode").changed() {
-                            self.plan_dirty = true;
+                        if ui.checkbox(&mut settings.hw_encode, "HW encode").changed() {
+                            *plan_changed = true;
                         }
-                        if self.hw_encode {
+                        if settings.hw_encode {
                             egui::ComboBox::from_id_salt("hw_backend_combo")
-                                .selected_text(self.hw_backend.label())
+                                .selected_text(settings.hw_backend.label())
                                 .show_ui(ui, |ui| {
                                     for b in [
                                         HwBackend::Auto,
@@ -609,10 +648,14 @@ impl MediaWorkspace {
                                         HwBackend::Vulkan,
                                     ] {
                                         if ui
-                                            .selectable_value(&mut self.hw_backend, b, b.label())
+                                            .selectable_value(
+                                                &mut settings.hw_backend,
+                                                b,
+                                                b.label(),
+                                            )
                                             .changed()
                                         {
-                                            self.plan_dirty = true;
+                                            *plan_changed = true;
                                         }
                                     }
                                 });
@@ -620,45 +663,46 @@ impl MediaWorkspace {
                     });
                 }
 
-                if (kind == MediaKind::Video || kind == MediaKind::Audio) && !self.lossless_copy {
+                if (kind == MediaKind::Video || kind == MediaKind::Audio) && !settings.lossless_copy
+                {
                     if kind == MediaKind::Video
-                        && ui.checkbox(&mut self.no_audio, "Strip audio").changed()
+                        && ui.checkbox(&mut settings.no_audio, "Strip audio").changed()
                     {
-                        self.plan_dirty = true;
+                        *plan_changed = true;
                     }
-                    if !self.no_audio {
+                    if !settings.no_audio {
                         ui.horizontal(|ui| {
                             ui.label("Audio:");
-                            let cur = self.audio_codec.unwrap_or(cfg.defaults.audio_codec);
+                            let cur = settings.audio_codec.unwrap_or(cfg.defaults.audio_codec);
                             egui::ComboBox::from_id_salt("audio_codec_combo")
                                 .selected_text(cur.label())
                                 .show_ui(ui, |ui| {
                                     for c in [AudioCodec::Aac, AudioCodec::Opus, AudioCodec::Mp3] {
                                         if ui
                                             .selectable_value(
-                                                &mut self.audio_codec,
+                                                &mut settings.audio_codec,
                                                 Some(c),
                                                 c.label(),
                                             )
                                             .changed()
                                         {
-                                            self.plan_dirty = true;
+                                            *plan_changed = true;
                                         }
                                     }
                                 });
                             if ui
                                 .add(
-                                    egui::TextEdit::singleline(&mut self.audio_bitrate_text)
+                                    egui::TextEdit::singleline(&mut settings.audio_bitrate_text)
                                         .hint_text("Auto")
                                         .desired_width(64.0),
                                 )
                                 .changed()
                             {
-                                self.plan_dirty = true;
+                                *plan_changed = true;
                             }
                         });
-                        if ui.checkbox(&mut self.mono, "Mono downmix").changed() {
-                            self.plan_dirty = true;
+                        if ui.checkbox(&mut settings.mono, "Mono downmix").changed() {
+                            *plan_changed = true;
                         }
                     }
                 }
@@ -666,17 +710,21 @@ impl MediaWorkspace {
                 if kind == MediaKind::Image {
                     ui.horizontal(|ui| {
                         ui.label("Format:");
-                        let label = self
+                        let label = settings
                             .image_format
                             .map_or("Keep source", ImageFormat::extension);
                         egui::ComboBox::from_id_salt("img_fmt_combo")
                             .selected_text(label)
                             .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_value(&mut self.image_format, None, "Keep source")
+                                    .selectable_value(
+                                        &mut settings.image_format,
+                                        None,
+                                        "Keep source",
+                                    )
                                     .changed()
                                 {
-                                    self.plan_dirty = true;
+                                    *plan_changed = true;
                                 }
                                 for f in [
                                     ImageFormat::Png,
@@ -686,69 +734,73 @@ impl MediaWorkspace {
                                 ] {
                                     if ui
                                         .selectable_value(
-                                            &mut self.image_format,
+                                            &mut settings.image_format,
                                             Some(f),
                                             f.extension(),
                                         )
                                         .changed()
                                     {
-                                        self.plan_dirty = true;
+                                        *plan_changed = true;
                                     }
                                 }
                             });
                     });
                     if ui
                         .checkbox(
-                            &mut self.auto_format,
+                            &mut settings.auto_format,
                             "Allow auto-format (PNG -> WebP/JPEG)",
                         )
                         .changed()
                     {
-                        self.plan_dirty = true;
+                        *plan_changed = true;
                     }
                     ui.horizontal(|ui| {
                         ui.label("Quality floor:");
                         if ui
-                            .add(egui::Slider::new(&mut self.quality_floor, 15..=95))
+                            .add(egui::Slider::new(&mut settings.quality_floor, 15..=95))
                             .changed()
                         {
-                            self.plan_dirty = true;
+                            *plan_changed = true;
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label("Max size:");
                         if ui
                             .add(
-                                egui::TextEdit::singleline(&mut self.resolution_text)
+                                egui::TextEdit::singleline(&mut settings.resolution_text)
                                     .hint_text("Auto (e.g. 1920x1080)")
                                     .desired_width(130.0),
                             )
                             .changed()
                         {
-                            self.plan_dirty = true;
+                            *plan_changed = true;
                         }
                     });
                 }
 
                 if ui
-                    .checkbox(&mut self.keep_metadata, "Keep EXIF/metadata")
+                    .checkbox(&mut settings.keep_metadata, "Keep EXIF/metadata")
                     .changed()
                 {
-                    self.plan_dirty = true;
+                    *plan_changed = true;
                 }
                 if ui
-                    .checkbox(&mut self.force_encode, "Force encode even if under target")
+                    .checkbox(
+                        &mut settings.force_encode,
+                        "Force encode even if under target",
+                    )
                     .changed()
                 {
-                    self.plan_dirty = true;
+                    *plan_changed = true;
                 }
             });
     }
 
     fn render_sidebar_footer(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         job_progress: Option<(f32, &str)>,
+        settings: &mut MediaSettings,
         actions: &mut MediaUiActions,
     ) {
         ui.add_space(4.0);
@@ -760,18 +812,21 @@ impl MediaWorkspace {
         ui.horizontal(|ui| {
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut self.output_path_text)
+                    egui::TextEdit::singleline(&mut settings.output_path_text)
                         .desired_width((ui.available_width() - 68.0).max(120.0)),
                 )
                 .changed()
             {
-                self.output_path_custom = !self.output_path_text.trim().is_empty();
+                settings.output_path_custom = !settings.output_path_text.trim().is_empty();
             }
             if ui.button("Save...").clicked() {
                 actions.browse_output = true;
             }
         });
-        ui.checkbox(&mut self.overwrite_output, "Allow overwriting destination");
+        ui.checkbox(
+            &mut settings.overwrite_output,
+            "Allow overwriting destination",
+        );
 
         ui.add_space(6.0);
         if let Some((frac, label)) = job_progress {

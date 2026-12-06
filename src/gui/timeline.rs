@@ -8,8 +8,10 @@ use egui::{
 use crate::units::Seconds;
 
 /// Events emitted by one frame of timeline interaction.
-#[derive(Debug, Default)]
+#[derive(Debug, PartialEq)]
 pub struct TimelineEvents {
+    /// Updated trim positions, playhead, and pointer drag target.
+    pub edit: TimelineEdit,
     /// True if trim start or end changed this frame.
     pub trim_changed: bool,
     /// Requested scrub timestamp if user dragged or clicked the timeline.
@@ -29,53 +31,65 @@ pub enum TimelineDrag {
     Playhead,
 }
 
-/// State backing the timeline widget.
-#[derive(Default)]
-pub struct TimelineState {
-    /// Total media duration in seconds.
-    pub duration: f64,
+/// Editable positions and pointer state for a timeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimelineEdit {
     /// Active trim start in seconds.
     pub trim_start: f64,
     /// Active trim end in seconds.
     pub trim_end: f64,
     /// Current playhead timestamp in seconds.
     pub playhead: f64,
+    /// Current pointer drag target.
+    pub active_drag: Option<TimelineDrag>,
+}
+
+/// State backing the timeline widget.
+#[derive(Default)]
+pub struct TimelineState {
+    /// Total media duration in seconds.
+    pub duration: f64,
+    /// Editable timeline positions and drag state.
+    pub edit: TimelineEdit,
     /// Filmstrip thumbnail textures indexed by slot.
     pub filmstrip: Vec<Option<TextureHandle>>,
     /// Audio waveform peak buckets `(min, max)` normalized to `-1.0..=1.0`.
     pub waveform: Vec<(f32, f32)>,
     /// Probed keyframe timestamps (rendered when stream copy mode is active).
     pub keyframes: Vec<f64>,
-    /// Current pointer drag target.
-    pub active_drag: Option<TimelineDrag>,
 }
 
 impl TimelineState {
     /// Initialize timeline state for a newly loaded clip of `duration` seconds.
     pub fn reset(&mut self, duration: f64, filmstrip_slots: usize) {
         self.duration = duration.max(0.05);
-        self.trim_start = 0.0;
-        self.trim_end = self.duration;
-        self.playhead = 0.0;
+        self.edit.trim_start = 0.0;
+        self.edit.trim_end = self.duration;
+        self.edit.playhead = 0.0;
         self.filmstrip = vec![None; filmstrip_slots];
         self.waveform.clear();
         self.keyframes.clear();
-        self.active_drag = None;
+        self.edit.active_drag = None;
     }
 
     /// Return true if trim bounds differ from the full clip.
     pub fn is_trimmed(&self) -> bool {
-        self.trim_start > 0.01 || (self.duration - self.trim_end) > 0.01
+        self.edit.trim_start > 0.01 || (self.duration - self.edit.trim_end) > 0.01
     }
 
     /// Draw the timeline strip and return any user interactions from this frame.
     pub fn ui(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         show_keyframes: bool,
         snapped_start: Option<f64>,
     ) -> TimelineEvents {
-        let mut ev = TimelineEvents::default();
+        let mut ev = TimelineEvents {
+            edit: self.edit,
+            trim_changed: false,
+            scrub_to: None,
+            is_dragging: false,
+        };
         let dur = self.duration.max(0.05);
 
         let desired_h = 74.0_f32;
@@ -162,8 +176,8 @@ impl TimelineState {
             }
         }
 
-        let start_x = time_to_x(self.trim_start);
-        let end_x = time_to_x(self.trim_end);
+        let start_x = time_to_x(ev.edit.trim_start);
+        let end_x = time_to_x(ev.edit.trim_end);
 
         // 4. Shaded masks outside the active trim range.
         let mask_fill = Color32::from_rgba_unmultiplied(6, 8, 12, 175);
@@ -208,7 +222,7 @@ impl TimelineState {
         painter.rect_filled(right_handle, CornerRadius::same(2), accent);
 
         // 6. Playhead needle.
-        let play_x = time_to_x(self.playhead);
+        let play_x = time_to_x(ev.edit.playhead);
         painter.line_segment(
             [
                 Pos2::new(play_x, inner.top() - 2.0),
@@ -229,11 +243,11 @@ impl TimelineState {
             let d_start = (pos.x - start_x).abs();
             let d_end = (pos.x - end_x).abs();
             if d_start <= 12.0 && d_start <= d_end {
-                self.active_drag = Some(TimelineDrag::StartHandle);
+                ev.edit.active_drag = Some(TimelineDrag::StartHandle);
             } else if d_end <= 12.0 {
-                self.active_drag = Some(TimelineDrag::EndHandle);
+                ev.edit.active_drag = Some(TimelineDrag::EndHandle);
             } else {
-                self.active_drag = Some(TimelineDrag::Playhead);
+                ev.edit.active_drag = Some(TimelineDrag::Playhead);
             }
         }
 
@@ -242,41 +256,41 @@ impl TimelineState {
         {
             let t = x_to_time(pos.x);
             ev.is_dragging = true;
-            match self.active_drag {
+            match ev.edit.active_drag {
                 Some(TimelineDrag::StartHandle) => {
-                    let clamped = t.clamp(0.0, (self.trim_end - 0.1).max(0.0));
-                    if (clamped - self.trim_start).abs() > 1e-4 {
-                        self.trim_start = clamped;
-                        self.playhead = clamped;
+                    let clamped = t.clamp(0.0, (ev.edit.trim_end - 0.1).max(0.0));
+                    if (clamped - ev.edit.trim_start).abs() > 1e-4 {
+                        ev.edit.trim_start = clamped;
+                        ev.edit.playhead = clamped;
                         ev.trim_changed = true;
                         ev.scrub_to = Some(clamped);
                     }
                 }
                 Some(TimelineDrag::EndHandle) => {
-                    let clamped = t.clamp((self.trim_start + 0.1).min(dur), dur);
-                    if (clamped - self.trim_end).abs() > 1e-4 {
-                        self.trim_end = clamped;
-                        self.playhead = clamped;
+                    let clamped = t.clamp((ev.edit.trim_start + 0.1).min(dur), dur);
+                    if (clamped - ev.edit.trim_end).abs() > 1e-4 {
+                        ev.edit.trim_end = clamped;
+                        ev.edit.playhead = clamped;
                         ev.trim_changed = true;
                         ev.scrub_to = Some(clamped);
                     }
                 }
                 Some(TimelineDrag::Playhead) | None => {
-                    let clamped = t.clamp(self.trim_start, self.trim_end);
-                    self.playhead = clamped;
+                    let clamped = t.clamp(ev.edit.trim_start, ev.edit.trim_end);
+                    ev.edit.playhead = clamped;
                     ev.scrub_to = Some(clamped);
                 }
             }
         } else if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            let clamped = x_to_time(pos.x).clamp(self.trim_start, self.trim_end);
-            self.playhead = clamped;
+            let clamped = x_to_time(pos.x).clamp(ev.edit.trim_start, ev.edit.trim_end);
+            ev.edit.playhead = clamped;
             ev.scrub_to = Some(clamped);
         }
 
         if response.drag_stopped() {
-            self.active_drag = None;
+            ev.edit.active_drag = None;
         }
 
         // Numeric trim readout + quick trim buttons underneath.
@@ -285,26 +299,26 @@ impl TimelineState {
             ui.label(
                 RichText::new(format!(
                     "In: {}   Out: {}   Clip: {}   Playhead: {}",
-                    Seconds(self.trim_start),
-                    Seconds(self.trim_end),
-                    Seconds((self.trim_end - self.trim_start).max(0.0)),
-                    Seconds(self.playhead)
+                    Seconds(ev.edit.trim_start),
+                    Seconds(ev.edit.trim_end),
+                    Seconds((ev.edit.trim_end - ev.edit.trim_start).max(0.0)),
+                    Seconds(ev.edit.playhead)
                 ))
                 .monospace()
                 .size(11.0),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Reset Trim").clicked() {
-                    self.trim_start = 0.0;
-                    self.trim_end = dur;
+                    ev.edit.trim_start = 0.0;
+                    ev.edit.trim_end = dur;
                     ev.trim_changed = true;
                 }
                 if ui.small_button("Set Out [O]").clicked() {
-                    self.trim_end = self.playhead.max((self.trim_start + 0.1).min(dur));
+                    ev.edit.trim_end = ev.edit.playhead.max((ev.edit.trim_start + 0.1).min(dur));
                     ev.trim_changed = true;
                 }
                 if ui.small_button("Set In [I]").clicked() {
-                    self.trim_start = self.playhead.min((self.trim_end - 0.1).max(0.0));
+                    ev.edit.trim_start = ev.edit.playhead.min((ev.edit.trim_end - 0.1).max(0.0));
                     ev.trim_changed = true;
                 }
             });

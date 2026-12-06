@@ -16,7 +16,7 @@ use winit::window::{Window, WindowId};
 
 use crate::config::Config;
 use crate::gui::gpu::GpuContext;
-use crate::gui::{ClampApp, apply_theme};
+use crate::gui::{App, Msg, apply_theme};
 
 struct WindowGfx {
     window: Arc<Window>,
@@ -29,7 +29,7 @@ struct WindowGfx {
 }
 
 struct WindowHost {
-    app: ClampApp,
+    app: App,
     gfx: Option<WindowGfx>,
     init_error: Option<anyhow::Error>,
     force_fallback: bool,
@@ -41,13 +41,8 @@ impl WindowHost {
         let w = gfx.surface_config.width.max(1);
         let h = gfx.surface_config.height.max(1);
 
-        let ctx = gfx.egui_ctx.clone();
-        self.app.poll_background(&ctx);
-
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
-        let mut full_output = ctx.run_ui(raw_input, |ui| {
-            self.app.build_ui(ui);
-        });
+        let mut full_output = self.app.frame(&gfx.egui_ctx, raw_input);
 
         gfx.egui_state
             .handle_platform_output(&gfx.window, full_output.platform_output);
@@ -277,7 +272,7 @@ impl ApplicationHandler<()> for WindowHost {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                self.app.open_path(path);
+                self.app.update(Msg::OpenPath(path));
                 request_redraw = true;
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -287,23 +282,23 @@ impl ApplicationHandler<()> for WindowHost {
             {
                 match code {
                     KeyCode::Space => {
-                        self.app.toggle_playback();
+                        self.app.update(Msg::TogglePlayback);
                         request_redraw = true;
                     }
                     KeyCode::KeyI => {
-                        self.app.set_trim_in_at_playhead();
+                        self.app.update(Msg::SetTrimIn);
                         request_redraw = true;
                     }
                     KeyCode::KeyO => {
-                        self.app.set_trim_out_at_playhead();
+                        self.app.update(Msg::SetTrimOut);
                         request_redraw = true;
                     }
                     KeyCode::ArrowLeft => {
-                        self.app.step_playhead(-1.0);
+                        self.app.update(Msg::StepPlayhead(-1.0));
                         request_redraw = true;
                     }
                     KeyCode::ArrowRight => {
-                        self.app.step_playhead(1.0);
+                        self.app.update(Msg::StepPlayhead(1.0));
                         request_redraw = true;
                     }
                     _ => {}
@@ -345,12 +340,12 @@ pub fn run_gui(cfg: Config, initial_path: Option<PathBuf>) -> Result<()> {
         .context("create winit event loop")?;
     let proxy = event_loop.create_proxy();
 
-    let mut app = ClampApp::new(cfg, false);
+    let mut app = App::new(cfg, false);
     app.set_wake_callback(Arc::new(move || {
         let _ = proxy.send_event(());
     }));
     if let Some(path) = initial_path {
-        app.open_path(path);
+        app.update(Msg::OpenPath(path));
     }
 
     let mut host = WindowHost {

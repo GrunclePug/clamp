@@ -2,6 +2,7 @@
 
 pub mod archive_view;
 pub mod gpu;
+pub mod headless;
 pub mod media_view;
 pub mod timeline;
 pub mod window;
@@ -11,18 +12,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, RichText, Stroke, TextStyle, TextureOptions, Vec2,
 };
 
 use crate::archive::{extract_archive, list_archive, pack_archive};
-use crate::config::{ArchiveFormat, Config, HwBackend, PresetConfig, VideoCodec};
+use crate::config::{
+    ArchiveFormat, Config, DefaultsConfig, HwBackend, PresetConfig, PreviewConfig, VideoCodec,
+};
 use crate::encode::execute_av_plan;
 use crate::ffmpeg::CancelToken;
-use crate::gui::archive_view::{ArchiveExtractWorkspace, ArchivePackWorkspace};
-use crate::gui::media_view::MediaWorkspace;
+use crate::gui::archive_view::{
+    ArchiveExtractWorkspace, ArchivePackWorkspace, ExtractUiActions, PackUiActions,
+};
+use crate::gui::media_view::{MediaUiActions, MediaWorkspace};
 use crate::image::execute_image_plan;
 use crate::plan::MediaPlan;
 use crate::preview::{
@@ -65,38 +70,68 @@ enum DialogResponse {
     ExtractPickDest(PathBuf),
 }
 
-/// Complete `clamp` GUI state (usable both windowed and in headless lavapipe tests).
-pub struct ClampApp {
-    /// Persisted user configuration.
-    pub config: Config,
-    /// Active workspace tab.
-    pub mode: WorkspaceMode,
-    /// Editable input path field in the top bar.
-    pub top_path_text: String,
-    /// Media compression & preview workspace.
-    pub media: MediaWorkspace,
-    /// Archive pack workspace.
-    pub pack: ArchivePackWorkspace,
-    /// Archive extract workspace.
-    pub extract: ArchiveExtractWorkspace,
-    /// Background preview & timeline engine.
-    pub preview: PreviewEngine,
-    /// Status or error banner shown at the bottom.
-    pub status_message: Option<(String, bool)>,
-    /// Whether the settings drawer is open.
-    pub settings_open: bool,
-    /// Draft fields for adding a new preset inside Settings.
-    new_preset_name: String,
-    new_preset_size: String,
-    /// Active background encode/pack/extract job.
-    running_job: Option<RunningJob>,
-    /// Pending async file dialog result.
-    dialog_rx: Option<Receiver<Option<DialogResponse>>>,
-    /// Optional window wake callback invoked whenever background threads send events.
-    wake: Option<WakeFn>,
+/// User or host input to the GUI application.
+pub enum Msg {
+    /// Select a workspace.
+    SelectMode(WorkspaceMode),
+    /// Edit the path in the top bar.
+    EditPath(String),
+    /// Open a file or directory.
+    OpenPath(PathBuf),
+    /// Show the native input file picker.
+    BrowseInput,
+    /// Show or hide the settings window.
+    ShowSettings(bool),
+    /// Apply Media workspace edits and actions.
+    Media(MediaUiActions),
+    /// Apply Archive Pack workspace edits and actions.
+    Pack(PackUiActions),
+    /// Apply Archive Extract workspace edits and actions.
+    Extract(ExtractUiActions),
+    /// Edit the encoder defaults.
+    EditDefaults(DefaultsConfig),
+    /// Edit the preview defaults.
+    EditPreview(PreviewConfig),
+    /// Edit the new preset fields.
+    EditPresetDraft { name: String, size: String },
+    /// Add the preset in the draft fields.
+    AddPreset,
+    /// Remove a named preset.
+    RemovePreset(String),
+    /// Save the current preferences.
+    SaveSettings,
+    /// Toggle preview playback.
+    TogglePlayback,
+    /// Set trim start at the current playhead position.
+    SetTrimIn,
+    /// Set trim end at the current playhead position.
+    SetTrimOut,
+    /// Move the playhead by the given number of seconds.
+    StepPlayhead(f64),
+    /// Consume pending preview, dialog, and job results.
+    PollBackground(egui::Context),
 }
 
-impl ClampApp {
+/// Complete `clamp` GUI state shared by the windowed and headless hosts.
+pub struct App {
+    config: Config,
+    mode: WorkspaceMode,
+    top_path_text: String,
+    media: MediaWorkspace,
+    pack: ArchivePackWorkspace,
+    extract: ArchiveExtractWorkspace,
+    preview: PreviewEngine,
+    status_message: Option<(String, bool)>,
+    settings_open: bool,
+    new_preset_name: String,
+    new_preset_size: String,
+    running_job: Option<RunningJob>,
+    dialog_rx: Option<Receiver<Option<DialogResponse>>>,
+    wake: Option<WakeFn>,
+    headless: bool,
+}
+
+impl App {
     /// Create a new GUI application instance (`headless = true` skips `cpal` audio init).
     pub fn new(config: Config, headless: bool) -> Self {
         let media = MediaWorkspace::new(&config);
@@ -117,6 +152,7 @@ impl ClampApp {
             running_job: None,
             dialog_rx: None,
             wake: None,
+            headless,
         }
     }
 
@@ -142,7 +178,7 @@ impl ClampApp {
     }
 
     /// Open any file or folder, auto-selecting Media, Archive Extract, or Archive Pack.
-    pub fn open_path(&mut self, path: PathBuf) {
+    fn open_path(&mut self, path: PathBuf) {
         self.top_path_text = path.to_string_lossy().into_owned();
         if path.is_dir() {
             self.mode = WorkspaceMode::ArchivePack;
@@ -211,7 +247,7 @@ impl ClampApp {
     }
 
     /// Toggle preview playback of the current trim window.
-    pub fn toggle_playback(&mut self) {
+    fn toggle_playback(&mut self) {
         if self.preview.is_playing() {
             self.preview.stop_playback();
             return;
@@ -222,26 +258,27 @@ impl ClampApp {
         if probe.duration_secs.is_none() {
             return;
         }
-        let start_pos = if self.media.timeline.playhead >= self.media.timeline.trim_end - 0.05 {
-            self.media.timeline.trim_start
-        } else {
-            self.media
-                .timeline
-                .playhead
-                .clamp(self.media.timeline.trim_start, self.media.timeline.trim_end)
-        };
+        let start_pos =
+            if self.media.timeline.edit.playhead >= self.media.timeline.edit.trim_end - 0.05 {
+                self.media.timeline.edit.trim_start
+            } else {
+                self.media.timeline.edit.playhead.clamp(
+                    self.media.timeline.edit.trim_start,
+                    self.media.timeline.edit.trim_end,
+                )
+            };
         let src_dims = probe
             .video
             .as_ref()
             .map_or((640, 360), |v| (v.display_width, v.display_height));
         let src_fps = probe.video.as_ref().map_or(30.0, |v| v.fps);
-        self.preview.set_volume(self.media.volume);
-        self.preview.set_muted(self.media.muted);
+        self.preview.set_volume(self.media.settings.volume);
+        self.preview.set_muted(self.media.settings.muted);
         if let Err(e) = self.preview.start_playback(PlaybackRequest {
             path: probe.path.clone(),
             start_pos,
-            trim_start: self.media.timeline.trim_start,
-            trim_end: self.media.timeline.trim_end,
+            trim_start: self.media.timeline.edit.trim_start,
+            trim_end: self.media.timeline.edit.trim_end,
             video_stream_index: probe.video.as_ref().map(|v| v.index),
             audio_stream_index: probe.audio.as_ref().map(|a| a.index),
             src_dims,
@@ -254,34 +291,38 @@ impl ClampApp {
     }
 
     /// Set trim start to current playhead (`I` shortcut).
-    pub fn set_trim_in_at_playhead(&mut self) {
+    fn set_trim_in_at_playhead(&mut self) {
         let dur = self.media.timeline.duration;
-        self.media.timeline.trim_start = self
+        self.media.timeline.edit.trim_start = self
             .media
             .timeline
+            .edit
             .playhead
-            .min((self.media.timeline.trim_end - 0.1).max(0.0))
+            .min((self.media.timeline.edit.trim_end - 0.1).max(0.0))
             .clamp(0.0, dur);
         self.media.plan_dirty = true;
     }
 
     /// Set trim end to current playhead (`O` shortcut).
-    pub fn set_trim_out_at_playhead(&mut self) {
+    fn set_trim_out_at_playhead(&mut self) {
         let dur = self.media.timeline.duration;
-        self.media.timeline.trim_end = self
+        self.media.timeline.edit.trim_end = self
             .media
             .timeline
+            .edit
             .playhead
-            .max((self.media.timeline.trim_start + 0.1).min(dur))
+            .max((self.media.timeline.edit.trim_start + 0.1).min(dur))
             .clamp(0.0, dur);
         self.media.plan_dirty = true;
     }
 
     /// Step the playhead by `delta_secs` and request an accurate preview frame.
-    pub fn step_playhead(&mut self, delta_secs: f64) {
-        let next = (self.media.timeline.playhead + delta_secs)
-            .clamp(self.media.timeline.trim_start, self.media.timeline.trim_end);
-        self.media.timeline.playhead = next;
+    fn step_playhead(&mut self, delta_secs: f64) {
+        let next = (self.media.timeline.edit.playhead + delta_secs).clamp(
+            self.media.timeline.edit.trim_start,
+            self.media.timeline.edit.trim_end,
+        );
+        self.media.timeline.edit.playhead = next;
         self.request_scrub_frame(next);
     }
 
@@ -303,7 +344,7 @@ impl ClampApp {
     }
 
     /// Poll all background channels (preview events, playback frames, worker progress, file dialogs).
-    pub fn poll_background(&mut self, ctx: &egui::Context) {
+    fn poll_background(&mut self, ctx: &egui::Context) {
         // 1. Debounced scrub trigger (~100 ms after last drag motion).
         if let Some((ts, when)) = self.media.pending_scrub {
             if when.elapsed() >= Duration::from_millis(100) {
@@ -356,13 +397,13 @@ impl ClampApp {
 
         // 3. Active playback poll + looping.
         if let Some((pos, frame_opt, reached_end)) = self.preview.poll_playback() {
-            self.media.timeline.playhead = pos;
+            self.media.timeline.edit.playhead = pos;
             if let Some(frame) = frame_opt {
                 self.update_preview_texture(ctx, &frame);
             }
             if reached_end {
-                if self.media.loop_trim {
-                    self.media.timeline.playhead = self.media.timeline.trim_start;
+                if self.media.settings.loop_trim {
+                    self.media.timeline.edit.playhead = self.media.timeline.edit.trim_start;
                     self.preview.stop_playback();
                     self.toggle_playback();
                 } else {
@@ -403,8 +444,8 @@ impl ClampApp {
                 match action {
                     DialogResponse::OpenAny(p) => self.open_path(p),
                     DialogResponse::MediaSave(p) => {
-                        self.media.output_path_text = p.to_string_lossy().into_owned();
-                        self.media.output_path_custom = true;
+                        self.media.settings.output_path_text = p.to_string_lossy().into_owned();
+                        self.media.settings.output_path_custom = true;
                     }
                     DialogResponse::PackAddFiles(paths) => self.pack.add_paths(paths),
                     DialogResponse::PackAddFolder(p) => self.pack.add_paths([p]),
@@ -446,8 +487,246 @@ impl ClampApp {
         }
     }
 
-    /// Build the full `egui` interface inside `ui`.
-    pub fn build_ui(&mut self, ui: &mut egui::Ui) {
+    /// Apply a user or host message to the application.
+    pub fn update(&mut self, msg: Msg) {
+        match msg {
+            Msg::SelectMode(mode) => self.mode = mode,
+            Msg::EditPath(path) => self.top_path_text = path,
+            Msg::OpenPath(path) => self.open_path(path),
+            Msg::BrowseInput => self.browse_input(),
+            Msg::ShowSettings(open) => self.settings_open = open,
+            Msg::Media(actions) => self.update_media(actions),
+            Msg::Pack(actions) => self.update_pack(actions),
+            Msg::Extract(actions) => self.update_extract(actions),
+            Msg::EditDefaults(defaults) => self.config.defaults = defaults,
+            Msg::EditPreview(preview) => self.config.preview = preview,
+            Msg::EditPresetDraft { name, size } => {
+                self.new_preset_name = name;
+                self.new_preset_size = size;
+            }
+            Msg::AddPreset => self.add_preset(),
+            Msg::RemovePreset(name) => {
+                self.config.presets.remove(&name);
+            }
+            Msg::SaveSettings if !self.headless => match self.config.save_default() {
+                Ok(path) => {
+                    self.media.plan_dirty = true;
+                    self.set_ok(format!("Saved config to {}", path.display()));
+                }
+                Err(e) => self.set_err(format!("Failed to save config: {e}")),
+            },
+            Msg::SaveSettings => {}
+            Msg::TogglePlayback => self.toggle_playback(),
+            Msg::SetTrimIn => self.set_trim_in_at_playhead(),
+            Msg::SetTrimOut => self.set_trim_out_at_playhead(),
+            Msg::StepPlayhead(seconds) => self.step_playhead(seconds),
+            Msg::PollBackground(ctx) => {
+                self.poll_background(&ctx);
+                if self.mode == WorkspaceMode::Media && self.media.plan_dirty {
+                    self.media.recompute_plan(&self.config);
+                }
+            }
+        }
+    }
+
+    /// Poll background work, render the view, and apply input once per frame.
+    pub fn frame(&mut self, ctx: &egui::Context, input: egui::RawInput) -> egui::FullOutput {
+        self.update(Msg::PollBackground(ctx.clone()));
+        let mut messages = None;
+        let output = ctx.run_ui(input, |ui| {
+            let pass_messages = self.view(ui);
+            // The first pass receives input events. Later passes can measure widgets again.
+            messages.get_or_insert(pass_messages);
+        });
+        if let Some(messages) = messages
+            && !messages.is_empty()
+        {
+            for message in messages {
+                self.update(message);
+            }
+            if let Some(wake) = &self.wake {
+                wake();
+            }
+        }
+        output
+    }
+
+    /// Return the current workspace mode.
+    pub fn mode(&self) -> WorkspaceMode {
+        self.mode
+    }
+
+    /// Inspect Media workspace state.
+    pub fn media(&self) -> &MediaWorkspace {
+        &self.media
+    }
+
+    fn update_media(&mut self, actions: MediaUiActions) {
+        if let Some(settings) = actions.settings {
+            self.media.settings = settings;
+        }
+        self.media.plan_dirty |= actions.plan_changed;
+        if actions.browse_input {
+            self.browse_input();
+        }
+        if actions.browse_output {
+            self.spawn_dialog(|| {
+                rfd::FileDialog::new()
+                    .save_file()
+                    .map(DialogResponse::MediaSave)
+            });
+        }
+        if actions.toggle_play {
+            self.toggle_playback();
+        }
+        if let Some(timeline) = actions.timeline {
+            self.media.timeline.edit = timeline.edit;
+            self.media.plan_dirty |= timeline.trim_changed;
+            if let Some(ts) = timeline.scrub_to {
+                if timeline.is_dragging {
+                    self.media.pending_scrub = Some((ts, Instant::now()));
+                } else {
+                    self.media.pending_scrub = None;
+                    self.request_scrub_frame(ts);
+                }
+            }
+        }
+        if actions.audio_controls_changed {
+            self.preview.set_volume(self.media.settings.volume);
+            self.preview.set_muted(self.media.settings.muted);
+        }
+        if self.media.plan_dirty {
+            self.media.recompute_plan(&self.config);
+        }
+        if actions.cancel_job {
+            self.cancel_running_job();
+        }
+        if actions.start_encode {
+            self.start_media_job();
+        }
+    }
+
+    fn update_pack(&mut self, actions: PackUiActions) {
+        if let Some(format) = actions.format {
+            self.pack.format = format;
+        }
+        if let Some(level) = actions.level {
+            self.pack.level = level;
+        }
+        if let Some(path) = actions.output_path_text {
+            self.pack.output_path_text = path;
+        }
+        if let Some(overwrite) = actions.overwrite {
+            self.pack.overwrite = overwrite;
+        }
+        if let Some(path) = actions.add_path_text {
+            self.pack.add_path_text = path;
+        }
+        if actions.start_pack {
+            self.start_pack_job();
+        }
+        if actions.clear_inputs {
+            self.pack.inputs.clear();
+            self.pack.refresh_totals();
+        }
+        if let Some(idx) = actions.remove_input
+            && idx < self.pack.inputs.len()
+        {
+            self.pack.inputs.remove(idx);
+            self.pack.refresh_totals();
+        }
+        if let Some(path) = actions.manual_input {
+            self.pack.add_paths([path]);
+        }
+        if actions.add_files {
+            self.spawn_dialog(|| {
+                rfd::FileDialog::new()
+                    .pick_files()
+                    .map(DialogResponse::PackAddFiles)
+            });
+        }
+        if actions.add_folder {
+            self.spawn_dialog(|| {
+                rfd::FileDialog::new()
+                    .pick_folder()
+                    .map(DialogResponse::PackAddFolder)
+            });
+        }
+        if actions.browse_output {
+            self.spawn_dialog(|| {
+                rfd::FileDialog::new()
+                    .save_file()
+                    .map(DialogResponse::PackSave)
+            });
+        }
+        if actions.cancel_job {
+            self.cancel_running_job();
+        }
+    }
+
+    fn update_extract(&mut self, actions: ExtractUiActions) {
+        if let Some(path) = actions.dest_dir_text {
+            self.extract.dest_dir_text = path;
+        }
+        if let Some(size) = actions.max_size_text {
+            self.extract.max_size_text = size;
+        }
+        if let Some(overwrite) = actions.overwrite {
+            self.extract.overwrite = overwrite;
+        }
+        if actions.browse_archive {
+            self.spawn_dialog(|| {
+                rfd::FileDialog::new()
+                    .add_filter("Archives", &["zip", "gz", "tgz"])
+                    .pick_file()
+                    .map(DialogResponse::ExtractOpenArchive)
+            });
+        }
+        if actions.browse_dest {
+            self.spawn_dialog(|| {
+                rfd::FileDialog::new()
+                    .pick_folder()
+                    .map(DialogResponse::ExtractPickDest)
+            });
+        }
+        if actions.cancel_job {
+            self.cancel_running_job();
+        }
+        if actions.start_extract {
+            self.start_extract_job();
+        }
+    }
+
+    fn browse_input(&mut self) {
+        self.spawn_dialog(|| {
+            rfd::FileDialog::new()
+                .pick_file()
+                .map(DialogResponse::OpenAny)
+        });
+    }
+
+    fn add_preset(&mut self) {
+        let name = self.new_preset_name.trim();
+        let size = self.new_preset_size.trim();
+        if !name.is_empty() && Bytes::parse(size).is_ok() {
+            self.config.presets.insert(
+                name.to_owned(),
+                PresetConfig {
+                    size: size.to_owned(),
+                    video_codec: Some(self.config.defaults.video_codec),
+                    audio_codec: Some(self.config.defaults.audio_codec),
+                    max_height: None,
+                    max_fps: None,
+                },
+            );
+            self.new_preset_name.clear();
+        }
+    }
+
+    fn view(&self, ui: &mut egui::Ui) -> Vec<Msg> {
+        let mut messages = Vec::new();
+        let mut mode = self.mode;
+        let mut path_text = self.top_path_text.clone();
         // Top navigation & file bar.
         egui::Panel::top("clamp_top_bar").show(ui, |ui| {
             ui.add_space(4.0);
@@ -459,39 +738,36 @@ impl ClampApp {
                         .color(Color32::from_rgb(138, 196, 255)),
                 );
                 ui.separator();
-                ui.selectable_value(&mut self.mode, WorkspaceMode::Media, "Media");
-                ui.selectable_value(&mut self.mode, WorkspaceMode::ArchivePack, "Archive Pack");
-                ui.selectable_value(
-                    &mut self.mode,
-                    WorkspaceMode::ArchiveExtract,
-                    "Archive Extract",
-                );
+                ui.selectable_value(&mut mode, WorkspaceMode::Media, "Media");
+                ui.selectable_value(&mut mode, WorkspaceMode::ArchivePack, "Archive Pack");
+                ui.selectable_value(&mut mode, WorkspaceMode::ArchiveExtract, "Archive Extract");
                 ui.separator();
 
+                if mode != self.mode {
+                    messages.push(Msg::SelectMode(mode));
+                }
                 if ui.button("Open...").clicked() {
-                    self.spawn_dialog(|| {
-                        rfd::FileDialog::new()
-                            .pick_file()
-                            .map(DialogResponse::OpenAny)
-                    });
+                    messages.push(Msg::BrowseInput);
                 }
                 let edit_w = (ui.available_width() - 150.0).max(160.0);
                 let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.top_path_text)
+                    egui::TextEdit::singleline(&mut path_text)
                         .hint_text("Type or paste file/folder path...")
                         .desired_width(edit_w),
                 );
+                if resp.changed() {
+                    messages.push(Msg::EditPath(path_text.clone()));
+                }
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Load").clicked() || enter) && !self.top_path_text.trim().is_empty() {
-                    let p = PathBuf::from(self.top_path_text.trim());
-                    self.open_path(p);
+                if (ui.button("Load").clicked() || enter) && !path_text.trim().is_empty() {
+                    messages.push(Msg::OpenPath(PathBuf::from(path_text.trim())));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .selectable_label(self.settings_open, "Settings")
                         .clicked()
                     {
-                        self.settings_open = !self.settings_open;
+                        messages.push(Msg::ShowSettings(!self.settings_open));
                     }
                 });
             });
@@ -527,106 +803,41 @@ impl ClampApp {
             .as_ref()
             .map(|j| (j.fraction, j.label.as_str()));
 
-        match self.mode {
+        match mode {
             WorkspaceMode::Media => {
                 let actions =
                     self.media
                         .ui(ui, &self.config, self.preview.is_playing(), job_progress);
-                if actions.browse_input {
-                    self.spawn_dialog(|| {
-                        rfd::FileDialog::new()
-                            .pick_file()
-                            .map(DialogResponse::OpenAny)
-                    });
-                }
-                if actions.browse_output {
-                    self.spawn_dialog(|| {
-                        rfd::FileDialog::new()
-                            .save_file()
-                            .map(DialogResponse::MediaSave)
-                    });
-                }
-                if actions.toggle_play {
-                    self.toggle_playback();
-                }
-                if let Some(ts) = actions.scrub_to {
-                    self.request_scrub_frame(ts);
-                }
-                if actions.audio_controls_changed {
-                    self.preview.set_volume(self.media.volume);
-                    self.preview.set_muted(self.media.muted);
-                }
-                if actions.cancel_job {
-                    self.cancel_running_job();
-                }
-                if actions.start_encode {
-                    self.start_media_job();
+                if actions != MediaUiActions::default() {
+                    messages.push(Msg::Media(actions));
                 }
             }
             WorkspaceMode::ArchivePack => {
                 let actions = self.pack.ui(ui, job_progress);
-                if actions.add_files {
-                    self.spawn_dialog(|| {
-                        rfd::FileDialog::new()
-                            .pick_files()
-                            .map(DialogResponse::PackAddFiles)
-                    });
-                }
-                if actions.add_folder {
-                    self.spawn_dialog(|| {
-                        rfd::FileDialog::new()
-                            .pick_folder()
-                            .map(DialogResponse::PackAddFolder)
-                    });
-                }
-                if actions.browse_output {
-                    self.spawn_dialog(|| {
-                        rfd::FileDialog::new()
-                            .save_file()
-                            .map(DialogResponse::PackSave)
-                    });
-                }
-                if actions.cancel_job {
-                    self.cancel_running_job();
-                }
-                if actions.start_pack {
-                    self.start_pack_job();
+                if actions != PackUiActions::default() {
+                    messages.push(Msg::Pack(actions));
                 }
             }
             WorkspaceMode::ArchiveExtract => {
                 let actions = self.extract.ui(ui, job_progress);
-                if actions.browse_archive {
-                    self.spawn_dialog(|| {
-                        rfd::FileDialog::new()
-                            .add_filter("Archives", &["zip", "gz", "tgz"])
-                            .pick_file()
-                            .map(DialogResponse::ExtractOpenArchive)
-                    });
-                }
-                if actions.browse_dest {
-                    self.spawn_dialog(|| {
-                        rfd::FileDialog::new()
-                            .pick_folder()
-                            .map(DialogResponse::ExtractPickDest)
-                    });
-                }
-                if actions.cancel_job {
-                    self.cancel_running_job();
-                }
-                if actions.start_extract {
-                    self.start_extract_job();
+                if actions != ExtractUiActions::default() {
+                    messages.push(Msg::Extract(actions));
                 }
             }
         }
 
         if self.settings_open {
-            self.render_settings_window(ui.ctx());
+            self.render_settings_window(ui.ctx(), &mut messages);
         }
+        messages
     }
 
-    fn render_settings_window(&mut self, ctx: &egui::Context) {
+    fn render_settings_window(&self, ctx: &egui::Context, messages: &mut Vec<Msg>) {
         let mut open = self.settings_open;
-        let mut save_clicked = false;
+        let mut defaults = self.config.defaults.clone();
+        let mut preview = self.config.preview.clone();
+        let mut name = self.new_preset_name.clone();
+        let mut size = self.new_preset_size.clone();
         egui::Window::new("Settings & Presets")
             .open(&mut open)
             .resizable(true)
@@ -646,12 +857,12 @@ impl ClampApp {
                         ("1080p", 1080),
                         ("Native", 0),
                     ] {
-                        ui.selectable_value(&mut self.config.preview.max_height, h, label);
+                        ui.selectable_value(&mut preview.max_height, h, label);
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Max preview FPS:");
-                    ui.add(egui::Slider::new(&mut self.config.preview.max_fps, 15..=60));
+                    ui.add(egui::Slider::new(&mut preview.max_fps, 15..=60));
                 });
 
                 ui.separator();
@@ -668,14 +879,14 @@ impl ClampApp {
                         VideoCodec::Av1,
                         VideoCodec::Vp9,
                     ] {
-                        ui.selectable_value(&mut self.config.defaults.video_codec, c, c.label());
+                        ui.selectable_value(&mut defaults.video_codec, c, c.label());
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.config.defaults.hw_encode, "Prefer HW encode");
+                    ui.checkbox(&mut defaults.hw_encode, "Prefer HW encode");
                     ui.label("Backend:");
                     egui::ComboBox::from_id_salt("cfg_hw_backend")
-                        .selected_text(self.config.defaults.hw_backend.label())
+                        .selected_text(defaults.hw_backend.label())
                         .show_ui(ui, |ui| {
                             for b in [
                                 HwBackend::Auto,
@@ -685,16 +896,12 @@ impl ClampApp {
                                 HwBackend::Amf,
                                 HwBackend::Vulkan,
                             ] {
-                                ui.selectable_value(
-                                    &mut self.config.defaults.hw_backend,
-                                    b,
-                                    b.label(),
-                                );
+                                ui.selectable_value(&mut defaults.hw_backend, b, b.label());
                             }
                         });
                 });
                 ui.checkbox(
-                    &mut self.config.defaults.strip_metadata,
+                    &mut defaults.strip_metadata,
                     "Strip EXIF/GPS metadata by default",
                 );
 
@@ -704,62 +911,52 @@ impl ClampApp {
                         .size(10.5)
                         .color(Color32::from_rgb(130, 146, 170)),
                 );
-                let mut to_remove: Option<String> = None;
                 for (name, preset) in &self.config.presets {
                     ui.horizontal(|ui| {
                         ui.label(format!("{name}: {}", preset.size));
                         if ui.small_button("Delete").clicked() {
-                            to_remove = Some(name.clone());
+                            messages.push(Msg::RemovePreset(name.clone()));
                         }
                     });
                 }
-                if let Some(rm) = to_remove {
-                    self.config.presets.remove(&rm);
-                }
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_preset_name)
-                            .hint_text("name")
-                            .desired_width(110.0),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_preset_size)
-                            .hint_text("15MB")
-                            .desired_width(80.0),
-                    );
-                    if ui.button("Add Preset").clicked() {
-                        let name = self.new_preset_name.trim().to_owned();
-                        let size = self.new_preset_size.trim().to_owned();
-                        if !name.is_empty() && Bytes::parse(&size).is_ok() {
-                            self.config.presets.insert(
-                                name,
-                                PresetConfig {
-                                    size,
-                                    video_codec: Some(self.config.defaults.video_codec),
-                                    audio_codec: Some(self.config.defaults.audio_codec),
-                                    max_height: None,
-                                    max_fps: None,
-                                },
-                            );
-                            self.new_preset_name.clear();
-                        }
-                    }
-                });
+                let add_clicked = ui
+                    .horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut name)
+                                .hint_text("name")
+                                .desired_width(110.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut size)
+                                .hint_text("15MB")
+                                .desired_width(80.0),
+                        );
+                        ui.button("Add Preset").clicked()
+                    })
+                    .inner;
 
+                if defaults != self.config.defaults {
+                    messages.push(Msg::EditDefaults(defaults));
+                }
+                if preview != self.config.preview {
+                    messages.push(Msg::EditPreview(preview));
+                }
+                if name != self.new_preset_name || size != self.new_preset_size {
+                    messages.push(Msg::EditPresetDraft { name, size });
+                }
+                if add_clicked {
+                    messages.push(Msg::AddPreset);
+                }
                 ui.add_space(8.0);
-                if ui.button("Save to config.toml").clicked() {
-                    save_clicked = true;
+                if ui
+                    .add_enabled(!self.headless, egui::Button::new("Save to config.toml"))
+                    .clicked()
+                {
+                    messages.push(Msg::SaveSettings);
                 }
             });
-        self.settings_open = open;
-        if save_clicked {
-            match self.config.save_default() {
-                Ok(p) => {
-                    self.media.plan_dirty = true;
-                    self.set_ok(format!("Saved config to {}", p.display()));
-                }
-                Err(e) => self.set_err(format!("Failed to save config: {e}")),
-            }
+        if open != self.settings_open {
+            messages.push(Msg::ShowSettings(open));
         }
     }
 
@@ -772,7 +969,7 @@ impl ClampApp {
     where
         F: FnOnce() -> Option<DialogResponse> + Send + 'static,
     {
-        if self.dialog_rx.is_some() {
+        if self.headless || self.dialog_rx.is_some() {
             return;
         }
         let (tx, rx) = self.wake_channel();
@@ -797,13 +994,13 @@ impl ClampApp {
         let Some(Ok(plan)) = self.media.live_plan.clone() else {
             return;
         };
-        let copy_if_already_fits = self.media.output_path_custom;
-        let output_path = if self.media.output_path_text.trim().is_empty() {
+        let copy_if_already_fits = self.media.settings.output_path_custom;
+        let output_path = if self.media.settings.output_path_text.trim().is_empty() {
             plan.default_output_path(&probe.path)
         } else {
-            PathBuf::from(self.media.output_path_text.trim())
+            PathBuf::from(self.media.settings.output_path_text.trim())
         };
-        let overwrite = self.media.overwrite_output;
+        let overwrite = self.media.settings.overwrite_output;
         let cancel: CancelToken = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = self.wake_channel();
@@ -984,8 +1181,8 @@ impl ClampApp {
             self.top_path_text,
             self.media.probe.is_some(),
             matches!(self.media.live_plan, Some(Ok(_))),
-            self.media.timeline.trim_start,
-            self.media.timeline.trim_end,
+            self.media.timeline.edit.trim_start,
+            self.media.timeline.edit.trim_end,
             self.pack.inputs.len(),
             self.extract.listing.as_ref().map_or(0, |l| l.entries.len()),
             self.settings_open
